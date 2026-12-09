@@ -488,10 +488,13 @@ public:
 	// Amount of scratch space to be left free (in Gb)
 	RFLOAT keep_free_scratch_Gb;
 
-	// Re-use data on scratch dir, i.e. dont delete data already there and copy again
+	// Sub-directory of relion_volatile that holds this project's particles
+	FileName fn_scratch_namespace;
+
+	// Deprecated: the cache is now shared and managed by itself
 	bool do_reuse_scratch;
 
-	// Don't delete scratch after finishing
+	// Deprecated: cached particles are no longer wiped when a job finishes
 	bool keep_scratch;
 
 	// Print the symmetry transformation matrices
@@ -943,6 +946,9 @@ public:
 
 	/// Interpret command line
 	void read(int argc, char **argv, int rank = 0);
+
+	/// Read the options that steer the scratch cache
+	void readScratchCacheOptions();
 
 	/// Interpret command line for the initial start of a run
 	void parseInitial(int argc, char **argv);

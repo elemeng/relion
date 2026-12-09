@@ -19,6 +19,7 @@
  ***************************************************************************/
 #ifndef EXP_MODEL_H_
 #define EXP_MODEL_H_
+#include <cstdint>
 #include <fstream>
 #include "src/matrix2d.h"
 #include "src/image.h"
@@ -36,6 +37,8 @@
 // Larger numbers will still be OK, but memory management might suffer
 #define MAX_NR_GROUPS 2000
 using namespace gravis;
+
+////////////// Scratch-disk cache
 
 ////////////// Hierarchical metadata model
 
@@ -111,7 +114,7 @@ public:
     // The optics group for this particle
     int optics_group;
 
-    // This is the Nth particle in its optics_group, for writing to scratch disk: filenames
+    // This is the Nth particle in its optics_group
     long int optics_group_id;
 
     // Random subset this particle belongs to
@@ -235,14 +238,38 @@ public:
 	// Observation model holding the data for all optics groups
 	ObservationModel obsModel;
 
-	// Directory on scratch disk to copy particles to
+	// Directory on scratch disk to copy particles to (ends with a slash)
 	FileName fn_scratch;
 
-	// Number of particles saved on the scratchdir, one for each optics_group
-	std::vector<long int> nr_parts_on_scratch;
+	// Root of the scratch cache, i.e. <scratch_dir>/relion_volatile/
+	FileName fn_scratch_root;
 
-	// Number of Gb on scratch disk before copying particles
-	RFLOAT free_space_Gb;
+	// Per particle: index into scratch_entry_paths of the cached stack, or -1
+	// when the particle is read from its original location. The mapping is
+	// positional: it relies on particles staying in the order they were read.
+	std::vector<int32_t> scratch_entry_of_particle;
+
+	// Per particle: image number within its source stack, used to build
+	// "<imgno>@<cached stack>". Zero for whole-file (3D / tilt-series)
+	// particles, which are read as a complete file.
+	std::vector<int32_t> scratch_imgno_of_particle;
+
+	// Cache path of every source stack, indexed by the values in
+	// scratch_entry_of_particle. Empty when the stack is not on scratch.
+	std::vector<FileName> scratch_entry_paths;
+
+	// Per particle: index into scratch_entry_paths of its cached CTF volume,
+	// or -1. Only used for 3D CTF correction (rlnCtfImage).
+	std::vector<int32_t> scratch_ctf_entry_of_particle;
+
+	// Number of particles this process reads from the scratch cache
+	long int nr_on_scratch;
+
+	// Lease on this node's cache; -1 when this process does not hold one.
+	// A lease protects every cached stack this job may read from LRU cleanup.
+	int scratch_lease_fd;
+	FileName fn_scratch_lease;
+	long int scratch_start_ns;
 
 	// Is this sub-tomograms?
 	bool is_tomo, is_3D;
@@ -253,6 +280,10 @@ public:
 		clear();
 	}
 
+	// The cache mapping is large and is not meant to be duplicated.
+	Experiment(const Experiment &) = delete;
+	Experiment &operator=(const Experiment &) = delete;
+
 	~Experiment()
 	{
 		clear();
@@ -260,6 +291,7 @@ public:
 
 	void clear()
 	{
+		closeScratchCache();
 		groups.clear();
 		groups.reserve(MAX_NR_GROUPS);
 		particles.clear(); // reserve upon reading
@@ -268,8 +300,15 @@ public:
 		nr_particles_subset1 = nr_particles_subset2 = 0;
 		nr_bodies = 1;
 		fn_scratch = "";
-		nr_parts_on_scratch.clear();
-		free_space_Gb = 10;
+		fn_scratch_root = "";
+		scratch_entry_of_particle.clear();
+		scratch_imgno_of_particle.clear();
+		scratch_entry_paths.clear();
+		scratch_ctf_entry_of_particle.clear();
+		nr_on_scratch = 0;
+		scratch_lease_fd = -1;
+		fn_scratch_lease = "";
+		scratch_start_ns = 0;
 		is_3D = false;
         is_tomo = false;
 		MDimg.clear();
@@ -359,30 +398,15 @@ public:
 	// Get the image name for a given part_id
 	bool getImageNameOnScratch(long int part_id, FileName &fn_img, bool is_ctf_image = false);
 
-	// For parallel executions, lock the scratch directory with a unique code, so we won't copy the same data many times to the same position
-	// This determines the lockname and removes the lock if it exists
-	FileName initialiseScratchLock(FileName _fn_scratch, FileName _fn_out);
+	// Work out where this run keeps its particles on the scratch disk. Cheap:
+	// it only derives paths, it does not touch the disk.
+	void setScratchDirectory(FileName _fn_scratch, FileName _project = "", int verb = 0);
 
-	// Returns true if particles need to be copied, and creates a lock file.
-	// Returns false if the particles do not need to be copied. In that case, only the number of particles on the scratch disk needs to be counted
-	// Also checks how much free space there is on the scratch dir
-	bool prepareScratchDirectory(FileName _fn_scratch, FileName fn_lock = "");
-
-	void setScratchDirectory(FileName _fn_scratch, bool do_reuse_scratch, int verb=0);
-
-	// Assign the per-optics-group scratch-file index to every particle.
-	// Duplicate source images (e.g. after symmetry expansion) share one cached
-	// file and therefore one index. The result depends only on particle order,
-	// so every MPI rank computes the same mapping.
-	void assignScratchFileIndices();
-
-	// Wipe the generic scratch directory clean
-	void deleteDataOnScratch();
-
-	// Copy particles from their original position to a scratch directory
-	// Monitor when the scratch disk gets to have fewer than free_scratch_Gb space,
-	// in that case, stop copying, and keep reading particles from where they were...
-	void copyParticlesToScratch(int verb, bool do_copy = true, bool also_do_ctf_image = false, RFLOAT free_scratch_Gb = 10);
+	// Mirror the source stacks that are missing from the cache. Existing
+	// stacks are re-used; the least recently used ones are removed only when
+	// the new stacks do not fit in the free space. do_ctf_image also caches
+	// the per-particle rlnCtfImage volumes (3D CTF correction only).
+	void copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_ctf_image = false);
 
     // Read from file
 	bool read(
@@ -397,6 +421,11 @@ public:
 
 
 private:
+
+	// Take and release the node-cache lease that protects this job's entries
+	// from another job's LRU cleanup.
+	void openScratchCache();
+	void closeScratchCache();
 
 	struct compareOpticsGroupsParticles
 	{

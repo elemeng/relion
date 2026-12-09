@@ -18,767 +18,1037 @@
  * author citations must be preserved.
  ***************************************************************************/
 
-// Scratch-disk caching of particle images.
+// Scratch-disk caching of particle stacks.
 //
-// Particles are copied to a local scratch disk as raw bytes: the MRC/MRCS
-// payload is never parsed or converted, so the on-disk representation
-// (float16 included) is preserved and the reader does the conversion when it
-// loads the image.
+// The cache is a mirror of the source tree:
+//
+//   <scratch_dir>/relion_volatile/<project>/<relative source path>
+//   <scratch_dir>/relion_volatile/<project>/_absolute/<absolute source path>
+//
+// A whole stack is copied verbatim with copy_file_range() (8 MB read/write
+// fallback), keeping the bytes, the slice numbering and the source mtime. A
+// cached stack is a hit when its size and mtime are exactly those of the
+// source; anything else is copied again. The reader selects slices with the usual "<imgno>@<stack>"
+// mechanism, so a job that uses several slices of one stack opens that stack
+// once.
+//
+// Space is managed by least-recently-used deletion: every job touches the
+// atime of the cached stacks it uses, and when the new stacks do not fit,
+// the oldest atimes are removed first. Nothing is deleted while there is
+// enough space. This is deliberately simple: there are no per-stack claims
+// or leases, so two jobs may copy the same stack concurrently (each writes
+// its own temporary file and publishes with an atomic rename), and a very old
+// atime can be removed even if a job that started earlier is still reading
+// it. The cached mtime is the source mtime, which is why usage is tracked
+// with atime.
 
-#include <map>
-#include <set>
 #include <algorithm>
 #include <atomic>
-#include <cmath>
+#include <cerrno>
+#include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <utility>
-#include <omp.h>
-#include "src/exp_model.h"
+#include <ctime>
+#include <iomanip>
+#include <set>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include "src/exp_model.h"
+
 using namespace gravis;
 
 namespace
 {
-	// Minimal view on the fixed 1024-byte MRC header, used by the raw-byte
-	// scratch copy. Only the fields needed to locate a slice in the source
-	// stack and to keep the data representation intact are read.
-	struct MrcHeaderInfo
+	const long int NS_PER_SEC = 1000000000L;
+
+	// FNV-1a, only used to make sanitized project names unique.
+	uint64_t fnv1a(const std::string &s)
 	{
-		int32_t nx = 0, ny = 0, nz = 0, mode = -1, nsymbt = 0;
-		bool swapped = false;
+		uint64_t h = 0xcbf29ce484222325ull;
+		for (unsigned char c : s)
+		{
+			h ^= c;
+			h *= 0x100000001b3ull;
+		}
+		return h;
+	}
+
+	struct FileStamp
+	{
+		bool ok = false;
+		long int size = 0;
+		long int mtime_ns = 0;
+		long int atime_ns = 0;
 	};
 
-	// Returns false for anything that should not be raw-copied (non-MRC files,
-	// unreadable headers or unsupported modes).
-	bool readMrcHeader(const FileName &fn, MrcHeaderInfo &h)
+	FileStamp stampOf(const struct stat &st)
 	{
-		FILE *fin = fopen(fn.c_str(), "rb");
-		if (!fin)
-			return false;
-
-		char buf[1024];
-		bool got_header = (fread(buf, 1, sizeof(buf), fin) == sizeof(buf));
-		fclose(fin);
-		if (!got_header)
-			return false;
-
-		memcpy(&h.nx,     buf +  0, sizeof(int32_t));
-		memcpy(&h.ny,     buf +  4, sizeof(int32_t));
-		memcpy(&h.nz,     buf +  8, sizeof(int32_t));
-		memcpy(&h.mode,   buf + 12, sizeof(int32_t));
-		memcpy(&h.nsymbt, buf + 92, sizeof(int32_t));
-
-		// Same test the MRC reader uses to spot a byte-swapped header
-		// (see parseMRCHeader): swap the integer fields before validating.
-		// The raw copy leaves the bytes untouched, so the file keeps its
-		// byte order and Image::read will still convert it correctly.
-		if (std::abs(h.mode) > SWAPTRIG || std::abs(h.nx) > SWAPTRIG)
-		{
-			h.swapped = true;
-			int32_t *fields[] = {&h.nx, &h.ny, &h.nz, &h.mode, &h.nsymbt};
-			for (int32_t *f : fields)
-			{
-				char *p = (char *) f;
-				std::swap(p[0], p[3]);
-				std::swap(p[1], p[2]);
-			}
-		}
-
-		// Implausible dimensions mean a corrupt header.
-		if (h.nx <= 0 || h.ny <= 0 || h.nz <= 0 || h.nsymbt < 0)
-			return false;
-
-		switch (h.mode)
-		{
-		case 0:   // signed char
-		case 1:   // signed short
-		case 2:   // float32
-		case 6:   // unsigned short
-		case 12:  // float16
-		case 101: // 4-bit (SerialEM)
-			return true;
-		default:
-			return false;
-		}
+		FileStamp s;
+		s.ok = true;
+		s.size = (long int) st.st_size;
+#if defined(__APPLE__)
+		s.mtime_ns = (long int) st.st_mtimespec.tv_sec * NS_PER_SEC + st.st_mtimespec.tv_nsec;
+		s.atime_ns = (long int) st.st_atimespec.tv_sec * NS_PER_SEC + st.st_atimespec.tv_nsec;
+#else
+		s.mtime_ns = (long int) st.st_mtim.tv_sec * NS_PER_SEC + st.st_mtim.tv_nsec;
+		s.atime_ns = (long int) st.st_atim.tv_sec * NS_PER_SEC + st.st_atim.tv_nsec;
+#endif
+		return s;
 	}
 
-	// Bytes occupied by one image (one z-slice) of an MRC stack.
-	bool mrcBytesPerImage(const MrcHeaderInfo &h, size_t &bytes_per_image)
-	{
-		const size_t n_pixels = (size_t) h.nx * (size_t) h.ny;
-
-		size_t bytes_per_pixel = 0;
-		switch (h.mode)
-		{
-		case 0:  bytes_per_pixel = 1; break;
-		case 1:
-		case 6:
-		case 12: bytes_per_pixel = 2; break;
-		case 2:  bytes_per_pixel = 4; break;
-		case 101:
-			// Two 4-bit pixels are packed into one byte. parseMRCHeader()
-			// rejects this mode when both dimensions are odd, so do the same.
-			if (h.nx % 2 != 0 && h.ny % 2 != 0)
-				return false;
-			bytes_per_image = n_pixels / 2;
-			return true;
-		default:
-			return false;
-		}
-
-		bytes_per_image = n_pixels * bytes_per_pixel;
-		return true;
-	}
-
-	// Write a 32-bit header field in the byte order of the source header, so
-	// patching a foreign-endian stack keeps producing a readable file.
-	void storeInt32(char *p, int32_t value, bool swapped)
-	{
-		char *v = (char *) &value;
-		if (swapped)
-		{
-			p[0] = v[3];
-			p[1] = v[2];
-			p[2] = v[1];
-			p[3] = v[0];
-		}
-		else
-		{
-			memcpy(p, v, 4);
-		}
-	}
-
-	// File length in bytes, or 0 when the file cannot be stat'ed.
-	size_t fileSize(const FileName &fn)
+	FileStamp statFile(const FileName &fn)
 	{
 		struct stat st;
 		if (stat(fn.c_str(), &st) != 0)
-			return 0;
-		return (size_t) st.st_size;
+			return FileStamp();
+		return stampOf(st);
 	}
 
-	// Stream nbytes from fin to fout through a reusable chunk buffer.
-	// Whole subtomogram files can be hundreds of MB, so they are never
-	// buffered in full.
+	// A cached stack is valid only when its size and mtime are exactly those
+	// of the source; anything else is re-cached.
+	bool matchesSource(const FileStamp &st, long int size, long int mtime_ns)
+	{
+		return st.ok && st.size == size && st.mtime_ns == mtime_ns;
+	}
+
+	long int nowNs()
+	{
+		struct timespec ts;
+		clock_gettime(CLOCK_REALTIME, &ts);
+		return (long int) ts.tv_sec * NS_PER_SEC + ts.tv_nsec;
+	}
+
+	// The cached file keeps the source mtime (that is the quick check), so
+	// "recently used" is tracked with the atime. Explicitly setting it works
+	// even when the file system is mounted with noatime/relatime.
+	bool touchAtime(const FileName &fn)
+	{
+		struct timespec ts[2];
+		ts[0].tv_sec = 0;
+		ts[0].tv_nsec = UTIME_NOW;
+		ts[1].tv_sec = 0;
+		ts[1].tv_nsec = UTIME_OMIT;
+		return utimensat(AT_FDCWD, fn.c_str(), ts, 0) == 0;
+	}
+
+	bool isDir(const FileName &fn)
+	{
+		struct stat st;
+		return stat(fn.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+	}
+
+	bool makeDir(const FileName &fn, mode_t mode)
+	{
+		if (mkdir(fn.c_str(), mode) != 0 && errno != EEXIST)
+			return false;
+		chmod(fn.c_str(), mode);
+		return true;
+	}
+
+	bool makeDirPath(const FileName &fn, mode_t mode)
+	{
+		for (size_t pos = 1; pos < fn.length(); pos++)
+		{
+			if (fn[pos] != '/')
+				continue;
+			const FileName prefix = fn.substr(0, pos);
+			if (!isDir(prefix) && !makeDir(prefix, mode))
+				return false;
+		}
+		return isDir(fn) || makeDir(fn, mode);
+	}
+
+	void readDir(const FileName &fn, std::vector<std::string> &names)
+	{
+		names.clear();
+		DIR *dir = opendir(fn.c_str());
+		if (!dir)
+			return;
+
+		struct dirent *entry;
+		while ((entry = readdir(dir)) != NULL)
+		{
+			const std::string name = entry->d_name;
+			if (name != "." && name != "..")
+				names.push_back(name);
+		}
+		closedir(dir);
+	}
+
+	long int freeSpaceBytes(const FileName &fn)
+	{
+		struct statvfs vfs;
+		if (statvfs(fn.c_str(), &vfs) != 0)
+			return 0;
+		return (long int) vfs.f_bsize * (long int) vfs.f_bavail;
+	}
+
+	std::string hostName()
+	{
+		char nodename[64] = "undefined";
+		gethostname(nodename, sizeof(nodename));
+		return std::string(nodename);
+	}
+
+	// flock() reports EINTR when a signal arrives while it waits.
+	bool flockNoBlock(int fd)
+	{
+		int rc;
+		do
+		{
+			rc = flock(fd, LOCK_EX | LOCK_NB);
+		}
+		while (rc != 0 && errno == EINTR);
+		return rc == 0;
+	}
+
+	// ------------------------------------------------------------------
+	// Mirrored paths
+	// ------------------------------------------------------------------
+
+	FileName cacheRoot(const FileName &fn_scratch)
+	{
+		FileName fn = fn_scratch;
+		if (fn.length() > 0 && fn[fn.length() - 1] != '/')
+			fn += '/';
+		return fn + "relion_volatile/";
+	}
+
+	FileName leasesDir(const FileName &fn_root)
+	{
+		return fn_root + "leases/";
+	}
+
+	// Turn a STAR path into its mirrored cache path under fn_project. Returns
+	// an empty name when the path cannot be mirrored exactly: "..", ".",
+	// doubled slashes, a non-CLEAN path, or an extension the RELION reader
+	// would misinterpret.
+	FileName mirrorPath(const FileName &fn_project, const FileName &fn_source, bool is_3D)
+	{
+		const FileName source = fn_source.removeFileFormat();
+
+		const std::string ext = source.getExtension();
+		const bool ext_ok = is_3D ? (ext == "mrc" || ext == "map") : (ext == "mrcs");
+		if (!ext_ok)
+			return "";
+
+		const bool absolute = (!source.empty() && source[0] == '/');
+		const size_t start = absolute ? 1 : 0;
+
+		std::vector<std::string> parts;
+		size_t pos = start;
+		while (pos <= source.length())
+		{
+			const size_t slash = source.find('/', pos);
+			const std::string comp = (slash == std::string::npos)
+			                       ? source.substr(pos) : source.substr(pos, slash - pos);
+			pos = (slash == std::string::npos) ? source.length() + 1 : slash + 1;
+
+			if (comp.empty() || comp == ".")
+				continue;
+			if (comp == "..")
+			{
+				if (!parts.empty())
+					parts.pop_back();
+				else
+					parts.push_back("_up");
+				continue;
+			}
+
+			parts.push_back(comp);
+		}
+
+		if (parts.empty() || parts.back().length() > 200)
+			return "";
+
+		FileName rel;
+		if (absolute)
+			rel += "_absolute/";
+		for (size_t i = 0; i + 1 < parts.size(); i++)
+		{
+			rel += parts[i];
+			rel += '/';
+		}
+		rel += parts.back();
+
+		return fn_project + rel;
+	}
+
+	// ------------------------------------------------------------------
+	// Per-stack claims
+	// ------------------------------------------------------------------
+
+	// Claim on one stack. A job that loses the claim skips the copy and
+	// re-checks the destination after the copy phase. A live copy keeps
+	// updating the claim's mtime; an older claim belongs to a job that died.
+	const long int CLAIM_STALE_NS = 600L * NS_PER_SEC;
+
+	FileName claimPath(const FileName &fn_dest)
+	{
+		return fn_dest + ".tmp";
+	}
+
+	// Returns a writable fd owning the claim, -1 when another live job owns
+	// it, or -2 on an unexpected error (errno set).
+	int claimEntry(const FileName &fn_tmp)
+	{
+		for (int attempt = 0; attempt < 2; attempt++)
+		{
+			const int fd = open(fn_tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
+			if (fd >= 0)
+			{
+				fchmod(fd, 0666);
+				return fd;
+			}
+			if (errno != EEXIST)
+				return -2;
+
+			const FileStamp st = statFile(fn_tmp);
+			if (!st.ok)
+				continue; // vanished; try again
+
+			if (nowNs() - st.mtime_ns > CLAIM_STALE_NS)
+			{
+				unlink(fn_tmp.c_str());
+				continue;
+			}
+			return -1;
+		}
+		return -1;
+	}
+
+	// ------------------------------------------------------------------
+	// Raw whole-stack copy
+	// ------------------------------------------------------------------
+
+	// copy_file_range() avoids a user-space bounce buffer. It is only used
+	// when the C library provides it; the stream copy is the fallback.
+#if defined(__linux__) && defined(__GLIBC__) && ((__GLIBC__ > 2) || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27))
+#define RELION_HAVE_COPY_FILE_RANGE 1
+#else
+#define RELION_HAVE_COPY_FILE_RANGE 0
+#endif
+
+	bool copyFileRangeAll(int fd_in, int fd_out, size_t nbytes, size_t &bytes_done)
+	{
+		bytes_done = 0;
+#if RELION_HAVE_COPY_FILE_RANGE
+		off64_t in_off = 0;
+		off64_t out_off = 0;
+		while (bytes_done < nbytes)
+		{
+			const ssize_t n = copy_file_range(fd_in, &in_off, fd_out, &out_off,
+			                                  nbytes - bytes_done, 0);
+			if (n > 0)
+			{
+				bytes_done += (size_t) n;
+				continue;
+			}
+			if (n == 0 || errno != EINTR)
+				return false;
+		}
+		return true;
+#else
+		(void) fd_in;
+		(void) fd_out;
+		(void) nbytes;
+		return false;
+#endif
+	}
+
 	bool copyBytes(FILE *fin, FILE *fout, size_t nbytes, std::vector<char> &chunk)
 	{
-		const size_t chunk_size = 8u << 20; // 8 MB
-
+		// Fewer read/write syscalls on the source (HDD/NFS) and destination.
+		const size_t chunk_size = 16u << 20;
 		while (nbytes > 0)
 		{
 			const size_t n = std::min(nbytes, chunk_size);
 			if (chunk.size() < n)
 				chunk.resize(n);
-
 			if (fread(chunk.data(), 1, n, fin) != n)
 				return false;
 			if (fwrite(chunk.data(), 1, n, fout) != n)
 				return false;
-
 			nbytes -= n;
 		}
 		return true;
 	}
 
-	// Name of the scratch file holding one particle image. Defined once so the
-	// writer and the reader of the cache cannot drift apart.
-	FileName scratchParticleFile(const FileName &fn_scratch, int optics_group, long int og_idx,
-	                             bool is_3D, bool is_tomo)
+	// Copy one whole stack into the already-claimed temporary file fn_tmp (fd)
+	// and publish it over fn_dest. The source mtime is preserved; the atime is
+	// "now" and is the LRU clock.
+	bool copyWholeStack(const FileName &fn_src, const FileName &fn_tmp, int fd,
+	                    const FileName &fn_dest, size_t size, long int mtime_ns,
+	                    std::vector<char> &buf)
 	{
-		const char *ext = is_3D ? ".mrc" : (is_tomo ? ".mrcs" : ".mrc");
-		return fn_scratch + "opticsgroup" + integerToString(optics_group + 1)
-		     + "_particle" + integerToString((int) (og_idx + 1)) + ext;
-	}
-
-	// Glob prefix shared by all particle files of an optics group.
-	FileName scratchParticlePrefix(const FileName &fn_scratch, int optics_group)
-	{
-		return fn_scratch + "opticsgroup" + integerToString(optics_group + 1) + "_particle";
-	}
-
-	// One raw byte copy of a particle image from its source into scratch.
-	struct CopyJob
-	{
-		int optics_group;
-		long int og_idx;      // scratch-file index within the optics group
-		FileName fn_src;      // source .mrcs stack (SPA 2D) or .mrc/.mrcs file (3D/tomo)
-		size_t byte_offset;   // byte offset in fn_src for this image
-		size_t byte_size;     // bytes of payload to copy
-		bool has_header;      // true: a patched 1024-byte header is prepended at write time
-		bool swapped;         // true: source header is big-endian on this machine
-	};
-
-	// Builds exactly one job per distinct scratch file, in scratch-file index
-	// order. The indices come from Experiment::assignScratchFileIndices(), which
-	// the caller has already run on every rank. That assigns each new source the
-	// next free index in particle order and gives duplicates the index of their
-	// first occurrence, so walking the particles in order sees each index either
-	// repeated (duplicate) or exactly one past the highest seen (new file).
-	// Recognising duplicates that way keeps a single source of truth for the
-	// mapping instead of re-deriving the "same source" rule here.
-	std::vector<CopyJob> buildCopyJobs(const std::vector<ExpParticle> &particles,
-	                                   bool is_3D, bool is_tomo, int nr_optics_groups)
-	{
-		std::vector<CopyJob> jobs;
-		// Cache headers so each source stack is opened only once.
-		std::map<FileName, MrcHeaderInfo> header_cache;
-		// Highest index emitted so far, per optics group.
-		std::vector<long int> next_idx(nr_optics_groups, 0);
-
-		for (long int part_id = 0; part_id < (long int) particles.size(); part_id++)
+		int fd_in = -1;
+#ifdef O_NOATIME
+		// Avoid an atime update on the source (a metadata write on NFS/HDD).
+		fd_in = open(fn_src.c_str(), O_RDONLY | O_CLOEXEC | O_NOATIME);
+		if (fd_in < 0 && (errno == EPERM || errno == EACCES))
+#endif
+			fd_in = open(fn_src.c_str(), O_RDONLY | O_CLOEXEC);
+		if (fd_in < 0)
 		{
-			const int optics_group = particles[part_id].optics_group;
-			const long int og_idx = particles[part_id].optics_group_id;
-
-			// A duplicate carries the index of its first occurrence, which has
-			// already produced a job pointing at the same file.
-			if (og_idx < next_idx[optics_group])
-				continue;
-			// Anything else means the numbering no longer matches particle
-			// order; silently continuing would write the wrong file.
-			if (og_idx != next_idx[optics_group])
-				REPORT_ERROR("BUG: scratch indices are not in particle order for optics group "
-				             + integerToString(optics_group + 1));
-			next_idx[optics_group] = og_idx + 1;
-
-			FileName fn_img = particles[part_id].name;
-			long int imgno;
-			FileName fn_stack;
-			fn_img.decompose(imgno, fn_stack);
-			// fn_stack is the file on disk; for names without "@index" it is
-			// simply fn_img itself.
-			const FileName &fn_src = fn_stack;
-
-			// Determine the real on-disk representation from the MRC header.
-			// Never assume float32: particle stacks are commonly float16.
-			MrcHeaderInfo hdr;
-			auto it_hdr = header_cache.find(fn_src);
-			if (it_hdr == header_cache.end())
-			{
-				if (!readMrcHeader(fn_src, hdr))
-					REPORT_ERROR("ERROR: cannot read a valid MRC header from " + fn_src);
-				header_cache[fn_src] = hdr;
-			}
-			else
-			{
-				hdr = it_hdr->second;
-			}
-
-			if (is_3D && hdr.nz <= 1)
-				REPORT_ERROR("BUG: inconsistent is_3D values!");
-
-			// SPA particle names always carry "@index"; a bare name is a
-			// single-image file and means its first (only) image.
-			if (!is_3D && !is_tomo && imgno < 1)
-				imgno = 1;
-
-			// Subtomogram particles are consumed as a whole stack (the reader
-			// takes img() in full), so the file is copied verbatim. SPA 2D
-			// particles are one image inside a shared .mrcs stack.
-			const bool whole_file = (is_3D || is_tomo);
-
-			CopyJob job;
-			job.optics_group = optics_group;
-			job.og_idx = og_idx;
-			job.byte_offset = 0;
-			job.byte_size = 0;
-			job.has_header = false;
-			job.swapped = hdr.swapped;
-
-			// Validate the source mode once and get its per-image byte count.
-			size_t image_bytes;
-			if (!mrcBytesPerImage(hdr, image_bytes))
-				REPORT_ERROR("ERROR: unsupported MRC mode in " + fn_src);
-
-			if (whole_file)
-			{
-				// Copy the whole file verbatim (header included). The on-disk
-				// length is authoritative; the header is only used for the
-				// dimensionality sanity check above.
-				job.fn_src = fn_src;
-				job.byte_size = fileSize(fn_src);
-				if (job.byte_size < 1024)
-					REPORT_ERROR("ERROR: cannot determine a valid size for " + fn_src);
-			}
-			else
-			{
-				// Extract a single image from the stack as raw bytes
-				if (imgno > hdr.nz)
-					REPORT_ERROR("ERROR: image number " + integerToString(imgno)
-					             + " exceeds stack size " + integerToString(hdr.nz)
-					             + " of " + fn_src);
-
-				job.fn_src = fn_stack;
-				job.byte_size = image_bytes;
-				job.has_header = true; // header is prepended at write time
-				job.byte_offset = 1024 + (size_t) hdr.nsymbt
-				                + (size_t)(imgno - 1) * image_bytes;
-
-				const size_t stack_size = fileSize(fn_stack);
-				if (stack_size > 0 && job.byte_offset + image_bytes > stack_size)
-					REPORT_ERROR("ERROR: stack " + fn_stack + " is smaller than its header claims ("
-					             + integerToString((long int) stack_size) + " bytes)");
-			}
-
-			jobs.push_back(job);
+			close(fd);
+			unlink(fn_tmp.c_str());
+			return false;
 		}
 
-		return jobs;
-	}
-
-	// Number of leading jobs whose bytes fit into the scratch space budget.
-	// Computed identically on every rank so the published indices agree.
-	long int jobsThatFit(const std::vector<CopyJob> &jobs, long int max_space)
-	{
-		long int total_bytes = 0;
-		long int n = 0;
-
-		for (long int i = 0; i < (long int) jobs.size(); i++)
-		{
-			const long int job_bytes = (long int) jobs[i].byte_size
-			                         + (jobs[i].has_header ? 1024 : 0);
-			if (total_bytes + job_bytes > max_space)
-				break;
-
-			total_bytes += job_bytes;
-			n = i + 1;
-		}
-
-		return n;
-	}
-
-	// Copies one job to fn_out. Returns false on any I/O failure; the caller
-	// removes the partial output file.
-	bool copyOneJob(const CopyJob &job, const FileName &fn_out, std::vector<char> &buf)
-	{
-		const size_t bsize = job.byte_size;
-		// 2D needs its patched header in front of the payload; 3D/tomo files
-		// already carry theirs and are streamed through the chunk buffer.
-		const size_t hdr_size = job.has_header ? 1024 : 0;
-		const size_t total_size = hdr_size + bsize;
-		if (hdr_size > 0 && buf.size() < total_size)
-			buf.resize(total_size);
-
-		FILE *fin = fopen(job.fn_src.c_str(), "rb");
+		FILE *fin = fdopen(fd_in, "rb");
 		if (!fin)
 		{
-			std::cerr << " Warning: cannot open " << job.fn_src << " for scratch copy, skipping." << std::endl;
+			close(fd_in);
+			close(fd);
+			unlink(fn_tmp.c_str());
+			return false;
+		}
+#ifdef POSIX_FADV_SEQUENTIAL
+		posix_fadvise(fileno(fin), 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+
+		FILE *fout = fdopen(fd, "wb");
+		if (!fout)
+		{
+			close(fd);
+			unlink(fn_tmp.c_str());
+			fclose(fin);
 			return false;
 		}
 
 		bool ok = true;
-		FILE *fout = NULL;
-
-		if (hdr_size > 0)
+		size_t done = 0;
+		if (!copyFileRangeAll(fileno(fin), fileno(fout), size, done))
 		{
-			// Patch the source stack header into a single-image header. The mode
-			// field (offset 12) is deliberately left untouched so float16 data
-			// stays float16 on scratch. Fields are written in the source
-			// header's byte order.
-			if (fread(buf.data(), 1, 1024, fin) != 1024)
-			{
-				std::cerr << " Warning: cannot read MRC header from " << job.fn_src << std::endl;
+			// copy_file_range() used explicit offsets, so the stdio positions
+			// are still at the start of both files.
+			if (fseeko(fout, (off_t) done, SEEK_SET) != 0
+			    || fseeko(fin, (off_t) done, SEEK_SET) != 0
+			    || !copyBytes(fin, fout, size - done, buf))
 				ok = false;
-			}
-			else
-			{
-				storeInt32(buf.data() +  8, 1, job.swapped); // nz = 1
-				storeInt32(buf.data() + 36, 1, job.swapped); // mz = 1
-				storeInt32(buf.data() + 88, 0, job.swapped); // ispg = 0 (single 2D image)
-				storeInt32(buf.data() + 92, 0, job.swapped); // nsymbt = 0 (drop ext header)
-			}
 		}
 
-		if (ok && job.byte_offset > 0
-		    && fseek(fin, (long int) job.byte_offset, SEEK_SET) != 0)
-		{
-			std::cerr << " Warning: cannot seek in " << job.fn_src << ", skipping." << std::endl;
+		if (fclose(fout) != 0)
 			ok = false;
+
+		// The copy must be byte-identical to the source snapshot the hit test
+		// used. If the source changed while we were reading it, discard the
+		// copy instead of publishing it under an old mtime.
+		if (ok)
+		{
+			struct stat st;
+			if (fstat(fileno(fin), &st) != 0
+			    || (long int) st.st_size != (long int) size
+			    || stampOf(st).mtime_ns != mtime_ns)
+				ok = false;
 		}
+		fclose(fin);
 
 		if (ok)
 		{
-			fout = fopen(fn_out.c_str(), "wb");
-			if (!fout)
-			{
-				std::cerr << " Warning: cannot write to " << fn_out << ", skipping." << std::endl;
+			struct timespec ts[2];
+			ts[0].tv_sec = 0;
+			ts[0].tv_nsec = UTIME_NOW;
+			ts[1].tv_sec = (time_t) (mtime_ns / NS_PER_SEC);
+			ts[1].tv_nsec = (long) (mtime_ns % NS_PER_SEC);
+			if (utimensat(AT_FDCWD, fn_tmp.c_str(), ts, 0) != 0)
 				ok = false;
-			}
 		}
 
-		if (ok && hdr_size > 0)
-		{
-			if (fread(buf.data() + 1024, 1, bsize, fin) != bsize)
-			{
-				std::cerr << " Warning: short read from " << job.fn_src << ", skipping." << std::endl;
-				ok = false;
-			}
-			else if (fwrite(buf.data(), 1, total_size, fout) != total_size)
-			{
-				std::cerr << " Warning: short write to " << fn_out << ", skipping." << std::endl;
-				ok = false;
-			}
-		}
-		else if (ok)
-		{
-			// 3D/tomo: stream the file so a big subtomogram is never held in
-			// memory in full.
-			if (!copyBytes(fin, fout, bsize, buf))
-			{
-				std::cerr << " Warning: copy of " << job.fn_src
-				          << " to " << fn_out << " failed, skipping." << std::endl;
-				ok = false;
-			}
-		}
+		if (ok && rename(fn_tmp.c_str(), fn_dest.c_str()) != 0)
+			ok = false;
 
-		fclose(fin);
-		if (fout)
-			fclose(fout);
+		if (!ok)
+			unlink(fn_tmp.c_str());
 
 		return ok;
 	}
 
-	// Copies the first n_copy jobs in parallel. Returns true if the run was
-	// aborted through the pipeline-control file. job_failed[i] is set for every
-	// job whose output file could not be written.
-	bool copyJobsToScratch(const std::vector<CopyJob> &jobs, long int n_copy,
-	                       const FileName &fn_scratch, bool is_3D, bool is_tomo,
-	                       std::vector<char> &job_failed)
+	// ------------------------------------------------------------------
+	// Least-recently-used cleanup
+	// ------------------------------------------------------------------
+
+	struct CacheItem
 	{
-		const int check_abort_frequency = 100;
-		std::atomic<bool> abort_copy(false);
-		// pipeline_control_check_abort_job() must not be called concurrently.
-		// With a dynamic schedule no single thread sees every iteration, but
-		// fetch_add hands out unique values, so exactly one thread sees each
-		// multiple of the frequency and polls on behalf of all of them.
-		std::atomic<long int> tasks_started(0);
+		FileName fn;
+		long int atime_ns = 0;
+		long int size = 0;
+	};
 
-		#pragma omp parallel
+	void walkCacheDir(const FileName &fn_dir, long int now_ns, std::vector<CacheItem> &items)
+	{
+		std::vector<std::string> names;
+		readDir(fn_dir, names);
+
+		for (const std::string &name : names)
 		{
-			// Thread-local buffer reused across jobs to keep memory pressure low.
-			std::vector<char> buf;
+			const FileName fn = fn_dir + name;
+			struct stat st;
+			if (lstat(fn.c_str(), &st) != 0)
+				continue;
 
-			#pragma omp for schedule(dynamic, 64)
-			for (long int i = 0; i < n_copy; i++)
+			if (S_ISDIR(st.st_mode))
 			{
-				if (abort_copy.load())
-					continue;
+				walkCacheDir(fn + "/", now_ns, items);
+				continue;
+			}
+			if (!S_ISREG(st.st_mode))
+				continue;
+			if (name == "CACHE_INFO")
+				continue;
 
-				const long int started = tasks_started.fetch_add(1);
-				if (started > 0 && started % check_abort_frequency == 0
-				    && pipeline_control_check_abort_job())
-				{
-					abort_copy.store(true);
-					continue;
-				}
+			const FileStamp stamp = stampOf(st);
 
-				const CopyJob &job = jobs[i];
-				const FileName fn_out = scratchParticleFile(
-						fn_scratch, job.optics_group, job.og_idx, is_3D, is_tomo);
+			// Hidden temporary files are ours; remove the stale ones.
+			if (!name.empty() && name[0] == '.')
+			{
+				if (name.find(".reliontmp.") != std::string::npos
+				    && now_ns - stamp.mtime_ns > 3600L * NS_PER_SEC)
+					unlink(fn.c_str());
+				continue;
+			}
+			if (name.length() >= 4 && name.compare(name.length() - 4, 4, ".tmp") == 0)
+			{
+				// A claim from a job that died.
+				if (now_ns - stamp.mtime_ns > 3600L * NS_PER_SEC)
+					unlink(fn.c_str());
+				continue;
+			}
 
-				if (!copyOneJob(job, fn_out, buf))
-				{
-					// Never leave a truncated file behind: a later --reuse_scratch
-					// run would otherwise treat it as valid cached data.
-					remove(fn_out.c_str());
-					job_failed[i] = 1;
-				}
+			CacheItem item;
+			item.fn = fn;
+			item.atime_ns = stamp.atime_ns;
+			item.size = stamp.size;
+			items.push_back(item);
+		}
+	}
+
+	// Removes the least recently used stacks until keep_bytes + needed_bytes
+	// are free. Stacks newer than the oldest live job lease are never touched.
+	long int cleanupCache(const FileName &fn_root, long int keep_bytes, long int needed_bytes,
+	                      long int protected_ns, long int now_ns, long int &n_removed)
+	{
+		std::vector<CacheItem> items;
+
+		std::vector<std::string> projects;
+		readDir(fn_root, projects);
+		for (const std::string &project : projects)
+		{
+			if (project == "leases")
+				continue;
+			const FileName fn_project = fn_root + project + "/";
+			if (isDir(fn_project))
+				walkCacheDir(fn_project, now_ns, items);
+		}
+
+		std::sort(items.begin(), items.end(),
+		          [](const CacheItem &a, const CacheItem &b)
+		          {
+			          if (a.atime_ns != b.atime_ns)
+				          return a.atime_ns < b.atime_ns;
+			          return a.fn < b.fn;
+		          });
+
+		const long int target = keep_bytes + needed_bytes;
+		long int free_bytes = freeSpaceBytes(fn_root);
+
+		for (const CacheItem &item : items)
+		{
+			if (free_bytes >= target)
+				break;
+			if (item.atime_ns >= protected_ns)
+				continue;
+			if (unlink(item.fn.c_str()) == 0)
+			{
+				free_bytes += item.size;
+				n_removed++;
 			}
 		}
 
-		return abort_copy.load();
+		return freeSpaceBytes(fn_root);
 	}
 
-	// Scratch counts for the rank that performed the copy. getImageNameOnScratch()
-	// treats "optics_group_id < nr_parts_on_scratch[og]" as "is cached", so this
-	// must be the contiguous prefix of files that actually made it onto disk:
-	// a gap would make later indices address a missing (or wrong) file.
-	std::vector<long int> contiguousScratchCounts(const std::vector<CopyJob> &jobs, long int n_copy,
-	                                              const std::vector<char> &job_failed,
-	                                              int nr_optics_groups)
+	// Start time of the oldest job still running on this node, or -1 when
+	// there is none. Leases whose owner died are removed on the way.
+	long int oldestLiveLease(const FileName &fn_root)
 	{
-		std::vector<long int> counts(nr_optics_groups, 0);
-		std::vector<char> closed(nr_optics_groups, 0);
+		long int oldest = -1;
+		std::vector<std::string> names;
+		readDir(leasesDir(fn_root), names);
 
-		for (long int i = 0; i < n_copy; i++)
+		for (const std::string &name : names)
 		{
-			const int og = jobs[i].optics_group;
-			if (closed[og])
+			const FileName fn = leasesDir(fn_root) + name;
+			const int fd = open(fn.c_str(), O_RDONLY);
+			if (fd < 0)
 				continue;
 
-			if (job_failed[i] || jobs[i].og_idx != counts[og])
-				closed[og] = 1;
-			else
-				counts[og]++;
+			if (flockNoBlock(fd))
+			{
+				// Nobody holds it: the job that created it is gone.
+				unlink(fn.c_str());
+				close(fd);
+				continue;
+			}
+
+			// "<host>.<pid>.<counter>.<start seconds>"; the start time is
+			// always the field after the last dot.
+			const size_t last_dot = name.rfind('.');
+			if (last_dot != std::string::npos)
+			{
+				const long int start = (long int) atol(name.substr(last_dot + 1).c_str());
+				if (start > 0 && (oldest < 0 || start < oldest))
+					oldest = start;
+			}
+			close(fd);
 		}
 
-		return counts;
+		return oldest;
 	}
 }
 
 bool Experiment::getImageNameOnScratch(long int part_id, FileName &fn_img, bool is_ctf_image)
 {
-	// CTF volumes are not copied to scratch; callers fall back to the original.
+	if (fn_scratch == "")
+		return false;
+
 	if (is_ctf_image)
-		return false;
-
-	int optics_group = getOpticsGroup(part_id);
-    //TODO: move optics_group_id to particle, not image!!!!
-	long int my_id = particles[part_id].optics_group_id;
-
-    //REPORT_ERROR("DEBUG: STILL NEED TO ACCOUNT FOR MULTIPLE IMAGES PER PARTICLE HEREE!!!!!! UNFINISHED CODE....");
-
-#ifdef DEBUG_SCRATCH
-	std::cerr << "part_id = " << part_id << " img_id = " << img_id << " my_id = " << my_id << " nr_parts_on_scratch[" << optics_group << "] = " << nr_parts_on_scratch[optics_group] << std::endl;
-#endif
-
-	if (fn_scratch != "" && my_id < nr_parts_on_scratch[optics_group])
 	{
-		fn_img = scratchParticleFile(fn_scratch, optics_group, my_id, is_3D, is_tomo);
-
-#ifdef DEBUG_SCRATCH
-		std::cerr << "getImageNameOnScratch: " << particles[part_id].name << " is cached at " << fn_img << std::endl;
-#endif
+		// 3D CTF volumes have their own per-particle mapping.
+		if (part_id < 0 || part_id >= (long int) scratch_ctf_entry_of_particle.size())
+			return false;
+		const int32_t entry = scratch_ctf_entry_of_particle[part_id];
+		if (entry < 0 || entry >= (long int) scratch_entry_paths.size())
+			return false;
+		const FileName &path = scratch_entry_paths[entry];
+		if (path == "")
+			return false;
+		fn_img = path;
 		return true;
 	}
-	else
-	{
+
+	if (part_id < 0 || part_id >= (long int) scratch_entry_of_particle.size())
 		return false;
-	}
-}
 
-void Experiment::assignScratchFileIndices()
-{
-	// Same numbering that copyParticlesToScratch() uses when it writes files.
-	std::vector<long int> og_idx_counter(numberOfOpticsGroups(), 0);
-	std::map<std::pair<FileName,int>, long int> seen_images;
-
-	for (long int part_id = 0; part_id < (long int) particles.size(); part_id++)
-	{
-		auto key = std::make_pair(particles[part_id].name, particles[part_id].optics_group);
-		auto it = seen_images.find(key);
-		if (it != seen_images.end())
-		{
-			particles[part_id].optics_group_id = it->second;
-		}
-		else
-		{
-			long int idx = og_idx_counter[particles[part_id].optics_group]++;
-			particles[part_id].optics_group_id = idx;
-			seen_images[key] = idx;
-		}
-	}
-}
-
-void Experiment::setScratchDirectory(FileName _fn_scratch, bool do_reuse_scratch, int verb)
-{
-	// Make sure fn_scratch ends with a slash
-	if (_fn_scratch[_fn_scratch.length()-1] != '/')
-		_fn_scratch += '/';
-	fn_scratch = _fn_scratch + "relion_volatile/";
-
-	// All ranks, including those that never copy, need the same
-	// particle-to-file mapping as the rank that wrote the files.
-	assignScratchFileIndices();
-
-	if (do_reuse_scratch)
-	{
-		nr_parts_on_scratch.resize(numberOfOpticsGroups(), 0);
-		for (int optics_group = 0; optics_group < numberOfOpticsGroups(); optics_group++)
-		{
-			// The same name parts the writer uses, so "[0-9]*" cannot pick up
-			// anything but this group's per-particle files.
-			const FileName prefix = scratchParticlePrefix(fn_scratch, optics_group);
-			const char *ext = is_3D ? ".mrc" : (is_tomo ? ".mrcs" : ".mrc");
-
-			FileName fn_tmp = prefix + "[0-9]*" + ext;
-			std::vector<FileName> fn_all;
-			fn_tmp.globFiles(fn_all, true);
-			std::set<FileName> present(fn_all.begin(), fn_all.end());
-
-			// Count only the contiguous run starting at index 1: an interrupted
-			// earlier copy can leave gaps, and getImageNameOnScratch() addresses
-			// files by index, not by how many exist.
-			long int nr_expected = 0;
-			for (long int part_id = 0; part_id < (long int) particles.size(); part_id++)
-				if (particles[part_id].optics_group == optics_group
-				    && particles[part_id].optics_group_id >= nr_expected)
-					nr_expected = particles[part_id].optics_group_id + 1;
-
-			long int n = 0;
-			while (n < nr_expected && present.count(scratchParticleFile(fn_scratch, optics_group, n, is_3D, is_tomo)))
-				n++;
-
-			nr_parts_on_scratch[optics_group] = n;
-#ifdef DEBUG_SCRATCH
-			if (verb > 0)
-				std::cerr << " optics_group= " << (optics_group + 1) << " nr_parts_on_scratch[optics_group]= " << nr_parts_on_scratch[optics_group] << std::endl;
-#endif
-		}
-	}
-}
-
-FileName Experiment::initialiseScratchLock(FileName _fn_scratch, FileName _fn_out)
-{
-	// Get a unique lockname for this run
-	int uniqnr = rand() % 100000;
-	FileName fn_uniq = _fn_out;
-	fn_uniq.replaceAllSubstrings("/", "_");
-	fn_uniq += "_lock" + integerToString(uniqnr);
-	FileName fn_lock = fn_scratch + fn_uniq;
-
-	if (exists(fn_lock))
-		remove(fn_lock.c_str());
-
-	return fn_lock;
-}
-
-bool Experiment::prepareScratchDirectory(FileName _fn_scratch, FileName fn_lock)
-{
-	if (fn_lock != "" && exists(fn_lock))
-	{
-		// Still measure how much free space there is
-		struct statvfs vfs;
-		statvfs(_fn_scratch.c_str(), &vfs);
-		char nodename[64] = "undefined";
-		gethostname(nodename,sizeof(nodename));
-		std::string myhost(nodename);
-		free_space_Gb = (RFLOAT)vfs.f_bsize * vfs.f_bfree / (1024 * 1024 * 1024);
-
+	const int32_t entry = scratch_entry_of_particle[part_id];
+	if (entry < 0 || entry >= (long int) scratch_entry_paths.size())
 		return false;
-	}
+
+	const FileName &path = scratch_entry_paths[entry];
+	if (path == "")
+		return false;
+
+	if (part_id >= (long int) scratch_imgno_of_particle.size())
+		return false;
+
+	const int32_t imgno = scratch_imgno_of_particle[part_id];
+
+	// The cached stack is a verbatim copy, so the slice number still selects
+	// the same image. Whole-file particles (3D / tilt series) carry imgno 0.
+	if (imgno > 0)
+		fn_img = integerToString((int) imgno) + "@" + path;
 	else
+		fn_img = path;
+
+	return true;
+}
+
+void Experiment::setScratchDirectory(FileName _fn_scratch, FileName _project, int verb)
+{
+	fn_scratch_root = cacheRoot(_fn_scratch);
+
+	FileName project = _project;
+	if (project == "")
 	{
-		// Wipe the directory clean and make a new one
-		std::string command;
-		deleteDataOnScratch();
+		// Two projects with the same directory name must not share a cache;
+		// the hash of the full path makes the default namespace unique.
+		char cwd[PATH_MAX];
+		if (getcwd(cwd, sizeof(cwd)) == NULL)
+			REPORT_ERROR("ERROR: cannot determine the current working directory");
+		project = FileName(cwd).removeDirectories(0);
 
-		// Make the scratch directory with write permissions
-		command = "install -d -m 0777 " + fn_scratch;
-		if (system(command.c_str()))
-			REPORT_ERROR("ERROR: cannot execute: " + command);
+		char suffix[24];
+		snprintf(suffix, sizeof(suffix), "_%08llx",
+		         (unsigned long long) (fnv1a(std::string(cwd)) & 0xffffffffull));
+		project += suffix;
+	}
 
-		// Touch the lock file
-		if(fn_lock != "")
-		{
-			touch(fn_lock);
-			command = "chmod 0777 " + fn_lock;
-			if (system(command.c_str()))
-				REPORT_ERROR("ERROR: cannot execute: " + command);
-		}
+	std::string clean;
+	bool changed = false;
+	for (size_t i = 0; i < project.length(); i++)
+	{
+		const char c = project[i];
+		const bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		               || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+		clean += safe ? c : '_';
+		changed = changed || !safe;
+	}
+	if (changed)
+	{
+		char suffix[24];
+		snprintf(suffix, sizeof(suffix), "_%08llx",
+		         (unsigned long long) (fnv1a(project) & 0xffffffffull));
+		clean += suffix;
+	}
+	if (clean == "" || clean == "." || clean == "..")
+		clean = "project";
 
-		// Measure how much free space there is
-		struct statvfs vfs;
-		statvfs(_fn_scratch.c_str(), &vfs);
-		char nodename[64] = "undefined";
-		gethostname(nodename,sizeof(nodename));
-		std::string myhost(nodename);
-		free_space_Gb = (RFLOAT)vfs.f_bsize * vfs.f_bfree / (1024 * 1024 * 1024);
-		std::cout << " + On host " << myhost << ": free scratch space = " << free_space_Gb << " Gb." << std::endl;
+	fn_scratch = fn_scratch_root + clean + "/";
 
-		return true;
+	if (verb > 0)
+		std::cout << " + Scratch cache: " << fn_scratch << std::endl;
+}
+
+void Experiment::openScratchCache()
+{
+	if (fn_scratch == "" || scratch_lease_fd >= 0)
+		return;
+
+	if (!makeDirPath(leasesDir(fn_scratch_root), 0777) || !makeDirPath(fn_scratch, 0777))
+		REPORT_ERROR("ERROR: cannot create the scratch directory " + fn_scratch);
+
+	// The lease is held for the whole job, so another job's LRU cleanup never
+	// removes a stack this job may read.
+	static std::atomic<long int> lease_counter(0);
+	const long int start = (long int) time(NULL);
+	const FileName fn_lease = leasesDir(fn_scratch_root) + hostName() + "."
+	                        + integerToString((int) getpid()) + "."
+	                        + integerToString(lease_counter.fetch_add(1)) + "."
+	                        + integerToString(start);
+
+	// A sweeper may remove the file between its creation and our lock; the
+	// link count catches that and the file is recreated.
+	int fd = -1;
+	for (int attempt = 0; ; attempt++)
+	{
+		fd = open(fn_lease.c_str(), O_RDWR | O_CREAT, 0666);
+		if (fd < 0)
+			REPORT_ERROR("ERROR: cannot create the scratch lease " + fn_lease);
+		fchmod(fd, 0666);
+		if (!flockNoBlock(fd))
+			REPORT_ERROR("ERROR: cannot lock the scratch lease " + fn_lease);
+
+		struct stat st;
+		if (fstat(fd, &st) == 0 && st.st_nlink > 0)
+			break;
+		close(fd);
+		if (attempt >= 8)
+			REPORT_ERROR("ERROR: cannot keep a lease on " + fn_lease);
+	}
+
+	scratch_lease_fd = fd;
+	fn_scratch_lease = fn_lease;
+	scratch_start_ns = start * NS_PER_SEC;
+}
+
+void Experiment::closeScratchCache()
+{
+	if (scratch_lease_fd >= 0)
+	{
+		unlink(fn_scratch_lease.c_str());
+		close(scratch_lease_fd);
+		scratch_lease_fd = -1;
+		fn_scratch_lease = "";
+		scratch_start_ns = 0;
 	}
 }
 
-void Experiment::deleteDataOnScratch()
+void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_ctf_image)
 {
-	// Wipe the scratch directory
-	if (fn_scratch != "" && exists(fn_scratch))
+	const long int n_part = (long int) particles.size();
+	const bool whole_file = (is_3D || is_tomo);
+
+	scratch_entry_of_particle.assign(n_part, -1);
+	scratch_imgno_of_particle.assign(n_part, 0);
+	scratch_entry_paths.clear();
+	scratch_ctf_entry_of_particle.assign(n_part, -1);
+	nr_on_scratch = 0;
+
+	if (fn_scratch == "")
+		return;
+
+	openScratchCache();
+	if (scratch_lease_fd < 0)
+		return;
+
+	// One record per distinct source stack, plus the per-particle mapping.
+	struct SourceStack
 	{
-		std::string command = " rm -rf " + fn_scratch;
-		if (system(command.c_str()))
-			REPORT_ERROR("ERROR: cannot execute: " + command);
-	}
-}
+		FileName clean;     // path without @imgno, with a :format specifier removed
+		FileName mirror;    // cache path, empty when this stack is not cached
+		long int size = 0;
+		long int mtime_ns = 0;
+		bool stat_ok = false;
+	};
 
-void Experiment::copyParticlesToScratch(int verb, bool do_copy, bool also_do_ctf_image, RFLOAT keep_free_scratch_Gb)
-{
+	std::vector<SourceStack> stacks;
+	std::vector<int32_t> source_of_particle(n_part, -1);
+	std::unordered_map<std::string, int32_t> index_of;
 
-    // This function relies on prepareScratchDirectory() being called before!
-
-	// CTF volumes are intentionally left where they are: only particle images
-	// are cached. The parameter is kept for call-site compatibility.
-	(void) also_do_ctf_image;
-
-	const long int max_space = (free_space_Gb - keep_free_scratch_Gb) * 1024 * 1024 * 1024; // in bytes
-	const int nr_og = numberOfOpticsGroups();
-#ifdef DEBUG_SCRATCH
-	std::cerr << " free_space_Gb = " << free_space_Gb << " GB, keep_free_scratch_Gb = " << keep_free_scratch_Gb << " GB.\n";
-	std::cerr << " Max space RELION can use = " << max_space << " bytes" << std::endl;
-#endif
-
-	nr_parts_on_scratch.resize(nr_og, 0);
-	// Every rank must agree on the particle-to-file mapping, so the indices
-	// are derived here from the particle list alone.
-	assignScratchFileIndices();
-
-	// Phase 0: one job per distinct scratch file (CTF volumes are not copied).
-	const std::vector<CopyJob> jobs = buildCopyJobs(particles, is_3D, is_tomo, nr_og);
-	const long int total_jobs = (long int) jobs.size();
-
-	// Phase 1: how many of them fit into the space we are allowed to use.
-	const long int n_copy = jobsThatFit(jobs, max_space);
-	if (n_copy < total_jobs && do_copy)
+	for (long int p = 0; p < n_part; p++)
 	{
-		char nodename[64] = "undefined";
-		gethostname(nodename, sizeof(nodename));
-		std::string myhost(nodename);
-		std::cerr << " Warning: scratch space full on " << myhost
-		          << ". Remaining " << (total_jobs - n_copy)
-		          << " particles will be read from where they were." << std::endl;
-	}
+		FileName fn_stack = particles[p].name;
+		long int imgno = 0;
+		fn_stack.decompose(imgno, fn_stack);
+		if (whole_file)
+			imgno = 0;
+		else if (imgno < 1)
+			imgno = 1;
 
-	if (verb > 0 && do_copy)
-	{
-		std::cout << " Copying " << n_copy << " particles to scratch directory: " << fn_scratch << std::endl;
-		init_progress_bar(total_jobs);
-	}
-
-	// Phase 2: the copy itself, done by the rank that owns the scratch disk.
-	std::vector<char> job_failed;
-	bool aborted = false;
-	if (do_copy)
-	{
-		job_failed.assign(n_copy, 0);
-		aborted = copyJobsToScratch(jobs, n_copy, fn_scratch, is_3D, is_tomo, job_failed);
-	}
-
-	if (aborted)
-		exit(RELION_EXIT_ABORTED);
-
-	// Phase 3: publish the per-optics-group counts the reader relies on.
-	if (do_copy)
-	{
-		nr_parts_on_scratch = contiguousScratchCounts(jobs, n_copy, job_failed, nr_og);
-	}
-	else
-	{
-		// Not the copying rank: publish the full count, as before. The read
-		// path verifies that the file exists before using it.
-		for (long int i = 0; i < total_jobs; i++)
-			nr_parts_on_scratch[jobs[i].optics_group]++;
-	}
-
-	long int total_copied = 0;
-	for (int og = 0; og < nr_og; og++)
-		total_copied += nr_parts_on_scratch[og];
-
-	if (verb)
-	{
-		progress_bar(total_jobs);
-		for (int i = 0; i < nr_og; i++)
+		const auto ins = index_of.emplace(fn_stack, (int32_t) stacks.size());
+		if (ins.second)
 		{
-			std::cout << " For optics_group " << (i + 1) << ", there are " << nr_parts_on_scratch[i] << " particles on the scratch disk." << std::endl;
+			SourceStack s;
+			s.clean = fn_stack.removeFileFormat();
+			s.mirror = mirrorPath(fn_scratch, s.clean, is_3D);
+			stacks.push_back(s);
+		}
+
+		source_of_particle[p] = ins.first->second;
+		scratch_imgno_of_particle[p] = (int32_t) imgno;
+	}
+
+	// For 3D CTF correction every particle also has an rlnCtfImage volume.
+	// Cache it like the particle data, with its own per-particle mapping.
+	// Jobs that do not use CTF correction skip it, so they never touch those
+	// files on the source.
+	if (is_3D && do_ctf_image)
+	{
+		std::unordered_map<std::string, int32_t> ctf_index;
+		for (long int p = 0; p < n_part; p++)
+		{
+			FileName fn_ctf;
+			if (!MDimg.getValue(EMDL_CTF_IMAGE, fn_ctf, p) || fn_ctf == "")
+				REPORT_ERROR("ERROR: missing rlnCtfImage for particle "
+				             + integerToString(p) + " while filling the scratch cache");
+
+			FileName ctf_stack = fn_ctf;
+			long int ctf_imgno = 0;
+			ctf_stack.decompose(ctf_imgno, ctf_stack);
+			const auto ins = ctf_index.emplace(ctf_stack, (int32_t) stacks.size());
+			if (ins.second)
+			{
+				SourceStack s;
+				s.clean = ctf_stack.removeFileFormat();
+				s.mirror = mirrorPath(fn_scratch, s.clean, true);
+				stacks.push_back(s);
+			}
+			scratch_ctf_entry_of_particle[p] = ins.first->second;
 		}
 	}
 
-	if (do_copy && total_copied > 1)
+	const long int n_stacks = (long int) stacks.size();
+	std::vector<char> present(n_stacks, 0);
+
+	// The expensive part on NFS/HDD is metadata: one stat for the source and
+	// one for the cached copy per stack. Do them concurrently so the round
+	// trips overlap instead of being serialised.
+	#pragma omp parallel for schedule(dynamic, 8)
+	for (long int i = 0; i < n_stacks; i++)
 	{
-		std::string command = " chmod -R 777 " + fn_scratch + "/";
-		if (system(command.c_str()))
-			REPORT_ERROR("ERROR in executing: " + command);
+		SourceStack &s = stacks[i];
+		if (s.mirror == "")
+			continue;
+
+		const FileStamp src = statFile(s.clean);
+		if (!src.ok)
+			continue;
+
+		s.stat_ok = true;
+		s.size = src.size;
+		s.mtime_ns = src.mtime_ns;
+
+		const FileStamp dst = statFile(s.mirror);
+		if (matchesSource(dst, s.size, s.mtime_ns))
+		{
+			// Another job's LRU may remove the file between the stat and our
+			// touch; re-check before trusting it.
+			if (!touchAtime(s.mirror))
+			{
+				const FileStamp again = statFile(s.mirror);
+				if (!matchesSource(again, s.size, s.mtime_ns))
+					continue;
+			}
+			present[i] = 1;
+		}
+	}
+
+	long int needed_bytes = 0;
+	std::vector<long int> to_sync;
+	for (long int i = 0; i < n_stacks; i++)
+	{
+		if (!stacks[i].stat_ok || present[i])
+			continue;
+		needed_bytes += stacks[i].size;
+		to_sync.push_back(i);
+	}
+
+	const long int keep_bytes = (long int) (keep_free_Gb * 1024.0 * 1024 * 1024);
+	const long int now_ns = nowNs();
+
+	// The cache walk costs one stat per cached stack, so only do it when the
+	// new stacks may not fit.
+	const bool space_short = (freeSpaceBytes(fn_scratch_root) - keep_bytes < needed_bytes);
+
+	long int n_removed = 0;
+	long int free_bytes;
+	if (space_short)
+	{
+		const long int oldest = oldestLiveLease(fn_scratch_root);
+		long int protected_ns = (oldest > 0) ? oldest * NS_PER_SEC : scratch_start_ns;
+		if (protected_ns <= 0)
+			protected_ns = now_ns;
+		free_bytes = cleanupCache(fn_scratch_root, keep_bytes, needed_bytes,
+		                          protected_ns, now_ns, n_removed);
+	}
+	else
+	{
+		free_bytes = freeSpaceBytes(fn_scratch_root);
+	}
+
+	// If the disk still cannot take everything, sync only what fits; the rest
+	// is read from the original location.
+	long int available = free_bytes - keep_bytes;
+	if (available < 0)
+		available = 0;
+
+	std::vector<int> sync;
+	long int n_skipped = 0;
+	for (long int i : to_sync)
+	{
+		SourceStack &s = stacks[i];
+		if (s.size < 0 || (long int) s.size > available)
+		{
+			n_skipped++;
+			continue;
+		}
+		available -= s.size;
+		sync.push_back((int) i);
+	}
+
+	if (!sync.empty())
+	{
+		// Create the mirrored directories first.
+		std::set<std::string> made;
+		for (const int i : sync)
+		{
+			const FileName &fn = stacks[i].mirror;
+			const size_t slash = fn.rfind('/');
+			const std::string dir = (slash == std::string::npos) ? "" : fn.substr(0, slash);
+			if (dir != "" && made.insert(dir).second && !isDir(dir))
+				makeDirPath(dir, 0777);
+		}
+	}
+
+	std::vector<char> copied(n_stacks, 0);
+	std::vector<char> busy(n_stacks, 0);
+	std::atomic<long int> n_synced_atomic(0);
+	std::atomic<long int> bytes_synced_atomic(0);
+
+	#pragma omp parallel
+	{
+		std::vector<char> buf;
+
+		#pragma omp for schedule(dynamic, 1)
+		for (long int k = 0; k < (long int) sync.size(); k++)
+		{
+			const int i = sync[k];
+			const SourceStack &s = stacks[i];
+			const FileName fn_tmp = claimPath(s.mirror);
+			const int fd = claimEntry(fn_tmp);
+			if (fd == -1)
+			{
+				// Another job is copying this stack; try to re-use it after
+				// the copy phase instead of duplicating the I/O.
+				busy[i] = 1;
+				continue;
+			}
+			if (fd == -2)
+				continue;
+
+			if (copyWholeStack(s.clean, fn_tmp, fd, s.mirror,
+			                   (size_t) s.size, s.mtime_ns, buf))
+			{
+				copied[i] = 1;
+				n_synced_atomic.fetch_add(1);
+				bytes_synced_atomic.fetch_add(s.size);
+			}
+		}
+	}
+
+	// A stack that another job was copying may have been published by now.
+	for (const int i : sync)
+	{
+		if (!busy[i] || present[i])
+			continue;
+		const FileStamp st = statFile(stacks[i].mirror);
+		if (matchesSource(st, stacks[i].size, stacks[i].mtime_ns))
+		{
+			if (!touchAtime(stacks[i].mirror))
+			{
+				const FileStamp again = statFile(stacks[i].mirror);
+				if (!matchesSource(again, stacks[i].size, stacks[i].mtime_ns))
+					continue;
+			}
+			present[i] = 1;
+		}
+	}
+
+	for (const int i : sync)
+	{
+		if (!copied[i])
+		{
+			if (!present[i])
+				n_skipped++;
+			continue;
+		}
+		present[i] = 1;
+		touchAtime(stacks[i].mirror);
+	}
+
+	const long int n_synced = n_synced_atomic.load();
+	const long int bytes_synced = bytes_synced_atomic.load();
+
+	scratch_entry_paths.assign(n_stacks, "");
+	for (long int i = 0; i < n_stacks; i++)
+		if (present[i])
+			scratch_entry_paths[i] = stacks[i].mirror;
+
+	long int n_cached_particles = 0;
+	for (long int p = 0; p < n_part; p++)
+	{
+		scratch_entry_of_particle[p] = source_of_particle[p];
+		const int32_t i = scratch_entry_of_particle[p];
+		if (i >= 0 && scratch_entry_paths[i] != "")
+			n_cached_particles++;
+	}
+
+	nr_on_scratch = n_cached_particles;
+
+	if (verb > 0)
+	{
+		const double gb = 1024.0 * 1024 * 1024;
+		std::cout << " + Scratch cache: " << nr_on_scratch << " of " << n_part
+		          << " particles are read from " << fn_scratch << "."
+		          << std::endl;
+		std::ostringstream extra;
+		extra << " + Scratch cache: " << n_stacks << " stacks, " << n_synced
+		      << " copied (" << std::fixed << std::setprecision(2)
+		      << (double) bytes_synced / gb << " Gb), " << n_skipped
+		      << " not cached, " << n_removed << " removed (LRU).";
+		std::cout << extra.str() << std::endl;
 	}
 }

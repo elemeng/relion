@@ -476,8 +476,7 @@ void MlOptimiser::parseContinue(int argc, char **argv)
     do_preread_images  = parser.checkOption("--preread_images", "Use this to let the leader process read all particles into memory. Be careful you have enough RAM for large data sets!");
     fn_scratch = parser.getOption("--scratch_dir", "If provided, particle stacks will be copied to this local scratch disk prior to refinement.", "");
     keep_free_scratch_Gb = textToFloat(parser.getOption("--keep_free_scratch", "Space available for copying particle stacks (in Gb)", "10"));
-    do_reuse_scratch = parser.checkOption("--reuse_scratch", "Re-use data on scratchdir, instead of wiping it and re-copying all data. This works only when ALL particles have already been cached.");
-    keep_scratch = parser.checkOption("--keep_scratch", "Don't remove scratch after convergence. Following jobs that use EXACTLY the same particles should use --reuse_scratch.");
+    readScratchCacheOptions();
 
 #ifdef ALTCPU
 	do_cpu = parser.checkOption("--cpu", "Use intel vectorisation implementation for CPU");
@@ -913,8 +912,7 @@ void MlOptimiser::parseInitial(int argc, char **argv)
     do_preread_images  = parser.checkOption("--preread_images", "Use this to let the leader process read all particles into memory. Be careful you have enough RAM for large data sets!");
     fn_scratch = parser.getOption("--scratch_dir", "If provided, particle stacks will be copied to this local scratch disk prior to refinement.", "");
     keep_free_scratch_Gb = textToFloat(parser.getOption("--keep_free_scratch", "Space available for copying particle stacks (in Gb)", "10"));
-    do_reuse_scratch = parser.checkOption("--reuse_scratch", "Re-use data on scratchdir, instead of wiping it and re-copying all data.");
-    keep_scratch = parser.checkOption("--keep_scratch", "Don't remove scratch after convergence. Following jobs that use EXACTLY the same particles should use --reuse_scratch.");
+    readScratchCacheOptions();
     do_fast_subsets = parser.checkOption("--fast_subsets", "Use faster optimisation by using subsets of the data in the first 15 iterations");
 #ifdef ALTCPU
     do_cpu = parser.checkOption("--cpu", "Use intel vectorisation implementation for CPU");
@@ -1566,6 +1564,18 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
 }
 
 /** ========================== Initialisation  =========================== */
+
+void MlOptimiser::readScratchCacheOptions()
+{
+    fn_scratch_namespace = parser.getOption("--scratch_namespace", "Sub-directory of relion_volatile that holds the particles of this project. Default: the project directory name plus a hash of its full path.", "");
+
+    // The cache is shared between jobs and cleaned up by itself, so these two
+    // no longer change anything; they are still accepted for existing pipelines.
+    do_reuse_scratch = parser.checkOption("--reuse_scratch", "DEPRECATED: cached particles are now re-used automatically.");
+    keep_scratch = parser.checkOption("--keep_scratch", "DEPRECATED: cached particles are now kept for other jobs automatically.");
+    if (do_reuse_scratch || keep_scratch)
+        std::cout << " + Note: --reuse_scratch and --keep_scratch are no longer needed; the scratch cache is shared and cleans itself up." << std::endl;
+}
 
 void MlOptimiser::initialise()
 {
@@ -2629,14 +2639,9 @@ void MlOptimiser::initialiseWorkLoad()
     // Now copy particle stacks to scratch if needed
     if (fn_scratch != "" && !do_preread_images)
     {
-            mydata.setScratchDirectory(fn_scratch, do_reuse_scratch, 1);
-
-        if (!do_reuse_scratch)
-        {
-            mydata.prepareScratchDirectory(fn_scratch);
-            bool also_do_ctfimage = (mymodel.data_dim == 3 && do_ctf_correction);
-            mydata.copyParticlesToScratch(1, true, also_do_ctfimage, keep_free_scratch_Gb);
-        }
+        mydata.setScratchDirectory(fn_scratch, fn_scratch_namespace, 1);
+        mydata.copyParticlesToScratch(1, keep_free_scratch_Gb,
+                                      mymodel.data_dim == 3 && do_ctf_correction);
     }
 
 }
@@ -3264,10 +3269,6 @@ void MlOptimiser::iterateWrapUp()
     omp_destroy_lock(&global_mutex);
     for (int i = 0; i < NR_CLASS_MUTEXES; i++)
         omp_destroy_lock(global_mutex2 + i);
-
-    // Delete volatile space on scratch
-    if (!keep_scratch)
-        mydata.deleteDataOnScratch();
 
 #ifdef MKLFFT
     fftw_cleanup_threads();

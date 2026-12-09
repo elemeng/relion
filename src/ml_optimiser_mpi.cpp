@@ -904,56 +904,15 @@ void MlOptimiserMpi::initialiseWorkLoad()
 	// Now copy particle stacks to scratch if needed
 	if (fn_scratch != "" && !do_preread_images)
 	{
-		mydata.setScratchDirectory(fn_scratch, do_reuse_scratch, verb);
-
-		if (!do_reuse_scratch)
+		// Without parallel disc I/O the leader reads every image for the
+		// expectation and sends the pixels to the followers, and the first
+		// follower reads every image once more to initialise sigma2_noise.
+		// The other followers never touch the particles, so they skip the cache.
+		if (do_parallel_disc_io || node->rank <= 1)
 		{
-			bool also_do_ctfimage = (mymodel.data_dim == 3 && do_ctf_correction);
-			if (do_parallel_disc_io)
-			{
-				FileName fn_lock = mydata.initialiseScratchLock(fn_scratch, fn_out);
-				// One rank after the other, all followers pass through mydata.prepareScratchDirectory()
-				// This way, only the first rank on each hostname will actually copy the particle stacks
-				// The rest will just update the filenames in exp_model
-				bool need_to_copy = false;
-				for (int inode = 0; inode < node->size; inode++)
-				{
-					if (inode == 0)
-					{
-						need_to_copy = false;
-					}
-					if (inode > 0 && inode == node->rank)
-					{
-						// The leader removes the lock if it existed
-						need_to_copy = mydata.prepareScratchDirectory(fn_scratch, fn_lock);
-					}
-					MPI_Barrier(MPI_COMM_WORLD);
-				}
-
-				int myverb = (node->rank == 1) ? ori_verb : 0; // Only the first follower
-				if (need_to_copy)
-					mydata.copyParticlesToScratch(myverb, true, also_do_ctfimage, keep_free_scratch_Gb);
-
-				MPI_Barrier(MPI_COMM_WORLD);
-				if (!need_to_copy) // This initialises nr_parts_on_scratch on non-first ranks by pretending --reuse_scratch
-				{
-					mydata.setScratchDirectory(fn_scratch, true, verb);
-					keep_scratch=true; // Setting keep_scratch for non-first ranks, to ensure that only first rank on each node deletes scratch during cleanup
-				}
-			}
-			else
-			{
-				// Only the leader needs to copy the data, as only the leader will be reading in images
-				if (node->isLeader())
-				{
-					mydata.prepareScratchDirectory(fn_scratch);
-					mydata.copyParticlesToScratch(1, true, also_do_ctfimage, keep_free_scratch_Gb);
-				}
-				else
-				{
-					mydata.copyParticlesToScratch(0, false, also_do_ctfimage, keep_free_scratch_Gb);
-				}
-			}
+			mydata.setScratchDirectory(fn_scratch, fn_scratch_namespace, verb);
+			mydata.copyParticlesToScratch((node->rank == 1) ? ori_verb : 0, keep_free_scratch_Gb,
+			                              mymodel.data_dim == 3 && do_ctf_correction);
 		}
 	}
 

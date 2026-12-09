@@ -7,6 +7,10 @@ target_link_libraries(tests relion_lib)
 target_link_libraries(tests ${FFTW_LIBRARIES})
 target_link_libraries(tests ${TIFF_LIBRARIES})
 
+# glibc >= 2.34 no longer makes SIGSTKSZ a compile-time constant, which the
+# bundled Catch2 needs for its POSIX signal handler.
+target_compile_definitions(tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)
+
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17")
 
 include_directories(tests PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests)

@@ -3220,8 +3220,8 @@ Remember that running a single MPI follower on each node that runs as many threa
 	{
 		default_scratch = DEFAULTSCRATCHDIR;
 	}
-	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will create a sub-directory in it called relion_volatile. If that relion_volatile directory already exists, it will be wiped. Then, the program will copy all input particles into a large stack inside the relion_volatile subdirectory. \
-Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
+	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will copy the input particle stacks into a sub-directory of it called relion_volatile. Inside that directory, the particles of each project are kept in a sub-directory of their own, and they are re-used by later jobs on the same computer. Particles that have not been read for a while are removed when the disk fills up. \
+Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. You may remove the relion_volatile directory yourself at any time.");
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
@@ -3500,8 +3500,8 @@ Remember that running a single MPI follower on each node that runs as many threa
 	{
 		default_scratch = DEFAULTSCRATCHDIR;
 	}
-	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will create a sub-directory in it called relion_volatile. If that relion_volatile directory already exists, it will be wiped. Then, the program will copy all input particles into a large stack inside the relion_volatile subdirectory. \
-Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
+	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will copy the input particle stacks into a sub-directory of it called relion_volatile. Inside that directory, the particles of each project are kept in a sub-directory of their own, and they are re-used by later jobs on the same computer. Particles that have not been read for a while are removed when the disk fills up. \
+Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. You may remove the relion_volatile directory yourself at any time.");
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
@@ -3902,8 +3902,8 @@ Remember that running a single MPI follower on each node that runs as many threa
 	{
 		default_scratch = DEFAULTSCRATCHDIR;
 	}
-	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will create a sub-directory in it called relion_volatile. If that relion_volatile directory already exists, it will be wiped. Then, the program will copy all input particles into a large stack inside the relion_volatile subdirectory. \
-Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
+	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will copy the input particle stacks into a sub-directory of it called relion_volatile. Inside that directory, the particles of each project are kept in a sub-directory of their own, and they are re-used by later jobs on the same computer. Particles that have not been read for a while are removed when the disk fills up. \
+Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. You may remove the relion_volatile directory yourself at any time.");
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
@@ -4394,8 +4394,8 @@ Remember that running a single MPI follower on each node that runs as many threa
 	{
 		default_scratch = DEFAULTSCRATCHDIR;
 	}
-	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will create a sub-directory in it called relion_volatile. If that relion_volatile directory already exists, it will be wiped. Then, the program will copy all input particles into a large stack inside the relion_volatile subdirectory. \
-Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
+	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will copy the input particle stacks into a sub-directory of it called relion_volatile. Inside that directory, the particles of each project are kept in a sub-directory of their own, and they are re-used by later jobs on the same computer. Particles that have not been read for a while are removed when the disk fills up. \
+Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. You may remove the relion_volatile directory yourself at any time.");
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
@@ -4774,8 +4774,8 @@ Remember that running a single MPI follower on each node that runs as many threa
 	{
 		default_scratch = DEFAULTSCRATCHDIR;
 	}
-	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will create a sub-directory in it called relion_volatile. If that relion_volatile directory already exists, it will be wiped. Then, the program will copy all input particles into a large stack inside the relion_volatile subdirectory. \
-Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
+	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will copy the input particle stacks into a sub-directory of it called relion_volatile. Inside that directory, the particles of each project are kept in a sub-directory of their own, and they are re-used by later jobs on the same computer. Particles that have not been read for a while are removed when the disk fills up. \
+Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. You may remove the relion_volatile directory yourself at any time.");
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
