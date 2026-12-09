@@ -63,6 +63,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -79,12 +80,20 @@
 #endif
 
 #include "src/exp_model.h"
+#include "src/pipeline_control.h"
 
 using namespace gravis;
 
 namespace
 {
 	const long int NS_PER_SEC = 1000000000L;
+
+	// strerror() need not be thread-safe; the copy loop formats errors from
+	// several OpenMP threads at once.
+	std::string errnoText(int err)
+	{
+		return std::error_code(err, std::generic_category()).message();
+	}
 
 	// Human-readable size for the cache log. RELION prints byte counts in
 	// binary units elsewhere ("Gb"), so these are KiB/MiB/GiB as well.
@@ -122,7 +131,7 @@ namespace
 
 	std::string plural(long int n, const std::string &noun)
 	{
-		return integerToString((int) n) + " " + noun + (n == 1 ? "" : "s");
+		return std::to_string(n) + " " + noun + (n == 1 ? "" : "s");
 	}
 
 	bool isMainOmpThread()
@@ -588,17 +597,20 @@ namespace
 	// "now" and is the LRU clock.
 	bool copyWholeStack(const FileName &fn_src, const FileName &fn_tmp, int fd,
 	                    const FileName &fn_dest, size_t size, long int mtime_ns,
-	                    std::vector<char> &buf)
+	                    std::vector<char> &buf, std::string &error)
 	{
+		error.clear();
 		int fd_in = -1;
 #ifdef O_NOATIME
 		// Avoid an atime update on the source (a metadata write on NFS/HDD).
+		// Fall back for any error: some file systems reject O_NOATIME.
 		fd_in = open(fn_src.c_str(), O_RDONLY | O_CLOEXEC | O_NOATIME);
-		if (fd_in < 0 && (errno == EPERM || errno == EACCES))
+		if (fd_in < 0)
 #endif
 			fd_in = open(fn_src.c_str(), O_RDONLY | O_CLOEXEC);
 		if (fd_in < 0)
 		{
+			error = std::string("open source: ") + errnoText(errno);
 			close(fd);
 			unlink(fn_tmp.c_str());
 			return false;
@@ -607,6 +619,7 @@ namespace
 		FILE *fin = fdopen(fd_in, "rb");
 		if (!fin)
 		{
+			error = std::string("open source stream: ") + errnoText(errno);
 			close(fd_in);
 			close(fd);
 			unlink(fn_tmp.c_str());
@@ -619,6 +632,7 @@ namespace
 		FILE *fout = fdopen(fd, "wb");
 		if (!fout)
 		{
+			error = std::string("open cache stream: ") + errnoText(errno);
 			close(fd);
 			unlink(fn_tmp.c_str());
 			fclose(fin);
@@ -634,11 +648,18 @@ namespace
 			if (fseeko(fout, (off_t) done, SEEK_SET) != 0
 			    || fseeko(fin, (off_t) done, SEEK_SET) != 0
 			    || !copyBytes(fin, fout, size - done, buf))
+			{
 				ok = false;
+				error = "read/write error";
+			}
 		}
 
 		if (fclose(fout) != 0)
+		{
 			ok = false;
+			if (error.empty())
+				error = std::string("flush cache file: ") + errnoText(errno);
+		}
 
 		// The copy must be byte-identical to the source snapshot the hit test
 		// used. If the source changed while we were reading it, discard the
@@ -646,10 +667,17 @@ namespace
 		if (ok)
 		{
 			struct stat st;
-			if (fstat(fileno(fin), &st) != 0
-			    || (long int) st.st_size != (long int) size
-			    || stampOf(st).mtime_ns != mtime_ns)
+			if (fstat(fileno(fin), &st) != 0)
+			{
 				ok = false;
+				error = std::string("stat source: ") + errnoText(errno);
+			}
+			else if ((long int) st.st_size != (long int) size
+			         || stampOf(st).mtime_ns != mtime_ns)
+			{
+				ok = false;
+				error = "source changed during copy";
+			}
 		}
 		fclose(fin);
 
@@ -661,11 +689,17 @@ namespace
 			ts[1].tv_sec = (time_t) (mtime_ns / NS_PER_SEC);
 			ts[1].tv_nsec = (long) (mtime_ns % NS_PER_SEC);
 			if (utimensat(AT_FDCWD, fn_tmp.c_str(), ts, 0) != 0)
+			{
 				ok = false;
+				error = std::string("set cache mtime: ") + errnoText(errno);
+			}
 		}
 
 		if (ok && rename(fn_tmp.c_str(), fn_dest.c_str()) != 0)
+		{
 			ok = false;
+			error = std::string("publish: ") + errnoText(errno);
+		}
 
 		if (!ok)
 			unlink(fn_tmp.c_str());
@@ -764,10 +798,7 @@ namespace
 			// this stack in the meantime. Re-stat so a fresh atime protects it.
 			const FileStamp st = statFile(item.fn);
 			if (!st.ok)
-			{
-				free_bytes += item.size; // already gone
-				continue;
-			}
+				continue; // already gone; the snapshot may already count it as free
 			if (st.atime_ns >= protected_ns)
 				continue;
 			if (unlink(item.fn.c_str()) == 0)
@@ -816,6 +847,53 @@ namespace
 		}
 
 		return oldest;
+	}
+
+	// True when fn_lease is the only live lease on this node. Used to decide
+	// whether the append-only fill counter can be restarted safely.
+	bool onlyLiveLeaseIs(const FileName &fn_root, const FileName &fn_lease)
+	{
+		bool saw_ours = false;
+		std::vector<std::string> names;
+		readDir(leasesDir(fn_root), names);
+
+		for (const std::string &name : names)
+		{
+			const FileName fn = leasesDir(fn_root) + name;
+			const int fd = open(fn.c_str(), O_RDONLY | O_CLOEXEC);
+			if (fd < 0)
+				continue;
+			const bool live = !flockNoBlock(fd);
+			close(fd);
+			if (!live)
+				continue;
+			if (fn == fn_lease)
+				saw_ours = true;
+			else
+				return false;
+		}
+		return saw_ours;
+	}
+
+	// Restart the fill-counter history when it has grown large and no other
+	// job is running. Without this the file grows by one record per published
+	// stack forever, and every job start has to sum the whole history.
+	void compactFillCounter(const FileName &fn_fill, const FileName &fn_root,
+	                        const FileName &fn_lease)
+	{
+		const long int compact_above = 1L << 20; // ~131k records
+		if (fn_fill == "")
+			return;
+
+		struct stat st;
+		if (stat(fn_fill.c_str(), &st) != 0 || (long int) st.st_size < compact_above)
+			return;
+		if (!onlyLiveLeaseIs(fn_root, fn_lease))
+			return;
+
+		const int fd = open(fn_fill.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+		if (fd >= 0)
+			close(fd);
 	}
 }
 
@@ -924,6 +1002,8 @@ void Experiment::setScratchDirectory(FileName _fn_scratch, FileName _project, in
 	}
 	if (clean == "" || clean == "." || clean == "..")
 		clean = "project";
+	if (clean == "leases")
+		clean += "_project"; // reserved for the lease files
 
 	fn_scratch = fn_scratch_root + clean + "/";
 
@@ -1006,13 +1086,18 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 	if (fn_scratch == "")
 		return;
 
+	if (pipeline_control_check_abort_job())
+		return;
+
 	openScratchCache();
 	if (scratch_lease_fd < 0)
 		return;
 
 	// Shared cache-wide fill counter (see fillCounterPath()). The baseline is
 	// read before the stat pass; updates then continue from that file offset.
-	int fill_fd = openFillCounter(fillCounterPath(fn_scratch_root, fn_scratch));
+	const FileName fn_fill_counter = fillCounterPath(fn_scratch_root, fn_scratch);
+	compactFillCounter(fn_fill_counter, fn_scratch_root, fn_scratch_lease);
+	int fill_fd = openFillCounter(fn_fill_counter);
 	long int fill_base_count = 0, fill_base_bytes = 0;
 	long int fill_seen_count = 0, fill_seen_bytes = 0, fill_offset = 0;
 	bool use_fill_counter = false;
@@ -1112,6 +1197,15 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		}
 	}
 
+	long int n_data_uncacheable = 0, n_ctf_uncacheable = 0;
+	for (long int p = 0; p < n_part; p++)
+	{
+		if (source_of_particle[p] < 0)
+			n_data_uncacheable++;
+		if (is_3D && do_ctf_image && scratch_ctf_entry_of_particle[p] < 0)
+			n_ctf_uncacheable++;
+	}
+
 	const long int n_stacks = (long int) stacks.size();
 	std::vector<char> present(n_stacks, 0);
 
@@ -1132,18 +1226,8 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		s.mtime_ns = src.mtime_ns;
 
 		const FileStamp dst = statFile(s.mirror);
-		if (matchesSource(dst, s.size, s.mtime_ns))
-		{
-			// Another job's LRU may remove the file between the stat and our
-			// touch; re-check before trusting it.
-			if (!touchAtime(s.mirror))
-			{
-				const FileStamp again = statFile(s.mirror);
-				if (!matchesSource(again, s.size, s.mtime_ns))
-					continue;
-			}
+		if (matchesSource(dst, s.size, s.mtime_ns) && touchAtime(s.mirror))
 			present[i] = 1;
-		}
 	}
 
 	// Totals and pre-copy cache state for the log. Files whose source could
@@ -1282,19 +1366,55 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		if (n_unavailable > 0)
 			std::cout << "; " << plural(n_unavailable, "file")
 			          << " unavailable on source";
+		if (n_data_uncacheable > 0)
+			std::cout << "; data files for "
+			          << plural(n_data_uncacheable, "particle")
+			          << " are not cacheable";
+		if (n_ctf_uncacheable > 0)
+			std::cout << "; CTF images for "
+			          << plural(n_ctf_uncacheable, "particle")
+			          << " are not cacheable";
 		std::cout << std::endl;
 	}
 
-	// Total for the official progress bar: stacks missing at baseline. Other
-	// ranks may have published some while our stat pass was running; counting
-	// those too keeps the bar and the shared counter on the same base.
-	long int fill_total = 0;
-	if (use_fill_counter && !sync.empty())
+	// Some of this process's queued stacks may have been published by other
+	// ranks after our stat pass. Re-check them now, both to avoid duplicate
+	// work and to keep the bar's total aligned with the shared counter.
+	std::atomic<bool> aborted(false);
+	if (!sync.empty())
 	{
-		updateFillStats(fill_fd, fill_seen_count, fill_seen_bytes, fill_offset);
-		const long int published_during_stat =
-			std::max(fill_seen_count - fill_base_count, (long int) 0);
-		fill_total = (long int) sync.size() + published_during_stat;
+		#pragma omp parallel for schedule(dynamic, 8)
+		for (long int r = 0; r < (long int) sync.size(); r++)
+		{
+			const int i = sync[r];
+			if (present[i])
+				continue;
+			SourceStack &s = stacks[i];
+			const FileStamp st = statFile(s.mirror);
+			if (matchesSource(st, s.size, s.mtime_ns) && touchAtime(s.mirror))
+				present[i] = 1;
+		}
+	}
+
+	long int n_sync_remaining = 0;
+	for (const int i : sync)
+		if (!present[i])
+			n_sync_remaining++;
+
+	long int fill_total = 0;
+	if (use_fill_counter && n_sync_remaining > 0)
+	{
+		if (!updateFillStats(fill_fd, fill_seen_count, fill_seen_bytes, fill_offset))
+			use_fill_counter = false;
+		else
+		{
+			// Rebase the counter after the re-check: stacks filled by other
+			// ranks before this point are already reflected in n_sync_remaining.
+			fill_base_count = fill_seen_count;
+			fill_base_bytes = fill_seen_bytes;
+			fill_start_ns = nowNs();
+			fill_total = n_sync_remaining;
+		}
 	}
 	const bool show_progress = (verb > 0 && fill_total > 0);
 	CountProgressBar cache_bar;
@@ -1317,6 +1437,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 
 	std::vector<char> copied(n_stacks, 0);
 	std::vector<char> busy(n_stacks, 0);
+	std::unordered_map<std::string, long int> cache_copy_errors;
 
 	long int last_progress_ns = nowNs();
 
@@ -1327,6 +1448,11 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		#pragma omp for schedule(dynamic, 1)
 		for (long int k = 0; k < (long int) sync.size(); k++)
 		{
+			if ((k & 0xff) == 0 && pipeline_control_check_abort_job())
+				aborted.store(true);
+			if (aborted.load())
+				continue;
+
 			// Official RELION bar, driven by the cache-wide counter. Only one
 			// thread touches it, and only when the value advances.
 			if (show_progress && isMainOmpThread())
@@ -1335,19 +1461,19 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 				if (now - last_progress_ns >= 2 * NS_PER_SEC)
 				{
 					last_progress_ns = now;
-						updateFillStats(fill_fd, fill_seen_count, fill_seen_bytes, fill_offset);
-						const long int done = std::min(
-							std::max(fill_seen_count - fill_base_count, (long int) 0),
-							fill_total);
-						const long int done_bytes = std::max(
-							fill_seen_bytes - fill_base_bytes, (long int) 0);
-						const double secs = (fill_start_ns > 0)
-						                  ? (double) (now - fill_start_ns) / NS_PER_SEC
-						                  : 0.0;
-						countProgressBarUpdate(cache_bar, (long) done,
-						                       (secs > 0)
-						                       ? formatSpeed(done_bytes, secs)
-						                       : "");
+					updateFillStats(fill_fd, fill_seen_count, fill_seen_bytes, fill_offset);
+					const long int done = std::min(
+						std::max(fill_seen_count - fill_base_count, (long int) 0),
+						fill_total);
+					const long int done_bytes = std::max(
+						fill_seen_bytes - fill_base_bytes, (long int) 0);
+					const double secs = (fill_start_ns > 0)
+					                  ? (double) (now - fill_start_ns) / NS_PER_SEC
+					                  : 0.0;
+					countProgressBarUpdate(cache_bar, (long) done,
+					                       (secs > 0)
+					                       ? formatSpeed(done_bytes, secs)
+					                       : "");
 				}
 			}
 
@@ -1357,19 +1483,10 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			// Another job may have published this stack between the hit test
 			// and now; re-use it instead of copying the same bytes again.
 			const FileStamp published = statFile(s.mirror);
-			if (matchesSource(published, s.size, s.mtime_ns))
+			if (matchesSource(published, s.size, s.mtime_ns) && touchAtime(s.mirror))
 			{
-				bool usable = touchAtime(s.mirror);
-				if (!usable)
-				{
-					const FileStamp again = statFile(s.mirror);
-					usable = matchesSource(again, s.size, s.mtime_ns);
-				}
-				if (usable)
-				{
-					present[i] = 1;
-					continue;
-				}
+				present[i] = 1;
+				continue;
 			}
 
 			const FileName fn_tmp = claimPath(s.mirror);
@@ -1382,10 +1499,32 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 				continue;
 			}
 			if (fd == -2)
+			{
+				if (verb > 1)
+				{
+					const std::string reason =
+						std::string("claim: ") + errnoText(errno);
+					#pragma omp critical(cache_copy_errors)
+					cache_copy_errors[reason]++;
+				}
 				continue;
+			}
 
+			// A peer may have published the stack after the hit test but before
+			// we created our claim: re-use it instead of copying it twice.
+			const FileStamp just_published = statFile(s.mirror);
+			if (matchesSource(just_published, s.size, s.mtime_ns)
+			    && touchAtime(s.mirror))
+			{
+				close(fd);
+				unlink(fn_tmp.c_str());
+				present[i] = 1;
+				continue;
+			}
+
+			std::string copy_error;
 			if (copyWholeStack(s.clean, fn_tmp, fd, s.mirror,
-			                   (size_t) s.size, s.mtime_ns, buf))
+			                   (size_t) s.size, s.mtime_ns, buf, copy_error))
 			{
 				copied[i] = 1;
 				if (fill_fd >= 0)
@@ -1398,6 +1537,13 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 					} while (wr < 0 && errno == EINTR);
 				}
 			}
+			else if (verb > 1)
+			{
+				const std::string reason =
+					copy_error.empty() ? std::string("unknown") : copy_error;
+				#pragma omp critical(cache_copy_errors)
+				cache_copy_errors[reason]++;
+			}
 		}
 	}
 
@@ -1407,16 +1553,9 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		if (!busy[i] || present[i])
 			continue;
 		const FileStamp st = statFile(stacks[i].mirror);
-		if (matchesSource(st, stacks[i].size, stacks[i].mtime_ns))
-		{
-			if (!touchAtime(stacks[i].mirror))
-			{
-				const FileStamp again = statFile(stacks[i].mirror);
-				if (!matchesSource(again, stacks[i].size, stacks[i].mtime_ns))
-					continue;
-			}
+		if (matchesSource(st, stacks[i].size, stacks[i].mtime_ns)
+		    && touchAtime(stacks[i].mirror))
 			present[i] = 1;
-		}
 	}
 
 	for (const int i : sync)
@@ -1434,9 +1573,14 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		if (!present[i])
 			retry.push_back(i);
 
-	for (int attempt = 0; attempt < 3 && !retry.empty(); attempt++)
+	for (int attempt = 0; attempt < 3 && !retry.empty() && !aborted.load(); attempt++)
 	{
 		::sleep(1);
+		if (pipeline_control_check_abort_job())
+		{
+			aborted.store(true);
+			break;
+		}
 
 		#pragma omp parallel
 		{
@@ -1445,30 +1589,48 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			#pragma omp for schedule(dynamic, 1)
 			for (long int r = 0; r < (long int) retry.size(); r++)
 			{
+				if ((r & 0xff) == 0 && pipeline_control_check_abort_job())
+					aborted.store(true);
+				if (aborted.load())
+					continue;
+
 				const int i = retry[r];
 				SourceStack &s = stacks[i];
 
 				const FileStamp dst = statFile(s.mirror);
-				if (matchesSource(dst, s.size, s.mtime_ns))
+				if (matchesSource(dst, s.size, s.mtime_ns) && touchAtime(s.mirror))
 				{
-					bool usable = touchAtime(s.mirror);
-					if (!usable)
-					{
-						const FileStamp again = statFile(s.mirror);
-						usable = matchesSource(again, s.size, s.mtime_ns);
-					}
-					if (usable)
-						present[i] = 1;
+					present[i] = 1;
 					continue;
 				}
 
 				const FileName fn_tmp = claimPath(s.mirror);
 				const int fd = claimEntry(fn_tmp);
 				if (fd < 0)
+				{
+					if (fd == -2 && verb > 1)
+					{
+						const std::string reason =
+							std::string("claim: ") + errnoText(errno);
+						#pragma omp critical(cache_copy_errors)
+						cache_copy_errors[reason]++;
+					}
 					continue;
+				}
 
+				const FileStamp just_published = statFile(s.mirror);
+				if (matchesSource(just_published, s.size, s.mtime_ns)
+				    && touchAtime(s.mirror))
+				{
+					close(fd);
+					unlink(fn_tmp.c_str());
+					present[i] = 1;
+					continue;
+				}
+
+				std::string copy_error;
 				if (copyWholeStack(s.clean, fn_tmp, fd, s.mirror,
-				                   (size_t) s.size, s.mtime_ns, buf))
+				                   (size_t) s.size, s.mtime_ns, buf, copy_error))
 				{
 					present[i] = 1;
 					if (fill_fd >= 0)
@@ -1480,6 +1642,13 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 							wr = ::write(fill_fd, &record, sizeof(record));
 						} while (wr < 0 && errno == EINTR);
 					}
+				}
+				else if (verb > 1)
+				{
+					const std::string reason =
+						copy_error.empty() ? std::string("unknown") : copy_error;
+					#pragma omp critical(cache_copy_errors)
+					cache_copy_errors[reason]++;
 				}
 			}
 		}
@@ -1493,22 +1662,27 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 
 	// Final snapshot of the shared cache. Another rank may have published a
 	// stack after the re-check above; using it here keeps the reported cache
-	// state and the per-particle mapping consistent.
-	for (const int i : sync)
+	// state and the per-particle mapping consistent. This also covers
+	// space-skipped entries: if another rank cached them, this process can use
+	// them too.
+	if (!aborted.load())
 	{
-		if (present[i])
-			continue;
-		const FileStamp st = statFile(stacks[i].mirror);
-		if (!matchesSource(st, stacks[i].size, stacks[i].mtime_ns))
-			continue;
-		if (!touchAtime(stacks[i].mirror))
+		for (long int i = 0; i < n_stacks; i++)
 		{
-			const FileStamp again = statFile(stacks[i].mirror);
-			if (!matchesSource(again, stacks[i].size, stacks[i].mtime_ns))
+			if (present[i] || !stacks[i].stat_ok)
 				continue;
+			const FileStamp st = statFile(stacks[i].mirror);
+			if (matchesSource(st, stacks[i].size, stacks[i].mtime_ns)
+			    && touchAtime(stacks[i].mirror))
+				present[i] = 1;
 		}
-		present[i] = 1;
 	}
+
+	long int n_present_final = 0;
+	for (long int i = 0; i < n_stacks; i++)
+		if (present[i])
+			n_present_final++;
+	const bool all_cached = (n_present_final == n_stacks);
 
 	long int fill_count = 0, fill_bytes = 0;
 	double fill_seconds = 0.0;
@@ -1528,12 +1702,14 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 
 	if (show_progress)
 	{
-		const long int done = std::min(
+		long int done = std::min(
 			std::max(fill_seen_count - fill_base_count, (long int) 0), fill_total);
-			countProgressBarUpdate(cache_bar, (long) done,
-			                       (fill_seconds > 0)
-			                       ? formatSpeed(fill_bytes, fill_seconds)
-			                       : "");
+		if (all_cached)
+			done = fill_total; // the cache is complete; cover the rebase window
+		countProgressBarUpdate(cache_bar, (long) done,
+		                       (fill_seconds > 0)
+		                       ? formatSpeed(fill_bytes, fill_seconds)
+		                       : "");
 		if (done < fill_total)
 			fprintf(stdout, "\n");
 		fflush(stdout);
@@ -1590,19 +1766,24 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		const long int n_not_cached = n_data_missing + n_ctf_missing;
 		const long int n_cached_files = n_data_cached_final + n_ctf_cached_final;
 
-		if (!sync.empty() || n_not_cached > 0)
+		if (!sync.empty() || n_not_cached > 0 || aborted.load())
 		{
 			std::cout << " + Scratch cache: ";
 			if (n_not_cached == 0)
-				std::cout << "all " << n_stacks << " files cached";
+				std::cout << "all " << n_stacks << " cacheable files cached";
 			else
-				std::cout << n_cached_files << " of " << n_stacks << " files cached";
+				std::cout << n_cached_files << " of " << n_stacks
+				          << " cacheable files cached";
 			std::cout << " (" << formatBytes(cached_bytes_final) << ")";
-			if (!sync.empty() && use_fill_counter && fill_count > 0 && fill_seconds > 0)
-				std::cout << "; filled " << plural(fill_count, "file")
-				          << " in " << std::fixed << std::setprecision(1)
+			if (!sync.empty() && use_fill_counter && fill_total > 0
+			    && fill_count > 0 && fill_seconds > 0)
+			{
+				const long int filled_files = std::min(fill_count, fill_total);
+				std::cout << "; filled " << plural(filled_files, "file")
+				          << " (cache-wide) in " << std::fixed << std::setprecision(1)
 				          << fill_seconds << " s ("
 				          << formatSpeed(fill_bytes, fill_seconds) << ")";
+			}
 			if (n_not_cached > 0)
 			{
 				std::cout << "; " << n_not_cached << " not cached ("
@@ -1611,7 +1792,9 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 					std::cout << " + " << plural(n_ctf_missing, "CTF image");
 				std::cout << ")";
 			}
-			std::cout << "; " << n_removed << " removed (LRU)" << std::endl;
+			if (aborted.load())
+				std::cout << "; aborted";
+			std::cout << std::endl;
 		}
 
 		if (n_part > 0)
@@ -1631,5 +1814,13 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			}
 			std::cout << std::endl;
 		}
+	}
+
+	if (verb > 1 && !cache_copy_errors.empty())
+	{
+		std::cout << " + Scratch cache: copy failures:";
+		for (const auto &entry : cache_copy_errors)
+			std::cout << " " << entry.second << " x " << entry.first << ";";
+		std::cout << std::endl;
 	}
 }

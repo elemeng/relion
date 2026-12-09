@@ -911,8 +911,9 @@ void MlOptimiserMpi::initialiseWorkLoad()
 		if (do_parallel_disc_io || node->rank <= 1)
 		{
 			mydata.setScratchDirectory(fn_scratch, fn_scratch_namespace, verb);
-			mydata.copyParticlesToScratch((node->rank == 1) ? ori_verb : 0, keep_free_scratch_Gb,
-			                              mymodel.data_dim == 3 && do_ctf_correction);
+			mydata.copyParticlesToScratch(
+				(node->size == 1 || node->rank == 1) ? ori_verb : 0, keep_free_scratch_Gb,
+				mymodel.data_dim == 3 && do_ctf_correction);
 		}
 	}
 
