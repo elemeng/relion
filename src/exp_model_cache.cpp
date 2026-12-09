@@ -43,9 +43,10 @@
 // - space is checked first; the least recently used stacks (by atime) are
 //   removed only when free - keep_free is too small for the new ones
 //
-// Cache-wide fill progress is appended to a hidden counter file at the cache
-// root: each published stack adds its size, so all ranks and jobs on the node
-// can report how much of the shared cache has been filled.
+// Per-job fill progress lives in a small shared-memory struct: each stack this
+// job publishes atomically increments the file count and adds its size, so all
+// ranks of the job report the same progress without appending records or
+// touching the cache directory.
 //
 // Usage is tracked with atime because the cached mtime is the source mtime,
 // which is the hit key. Each operation below documents its syscall cost.
@@ -70,6 +71,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
@@ -209,92 +211,131 @@ namespace
 		fflush(stdout);
 	}
 
-	// Cache-wide fill counter. Every process that publishes a stack appends
-	// one record with the stack size; the progress line reads the file to
-	// report progress across all ranks and jobs that share this node-local
-	// cache. The file is hidden and lives at the cache root, so the LRU walk
-	// (which only descends into project directories) never treats it as a
-	// cache entry.
-	const size_t FILL_RECORD_BYTES = sizeof(uint64_t);
-
-	FileName fillCounterPath(const FileName &fn_root, const FileName &fn_cache)
+	// Per-job fill statistics in shared memory. Ranks update two atomic
+	// counters (files and bytes); there are no appended records and no I/O in
+	// the copy path. The object is named from the cache root and job tag and
+	// is unlinked again after the fill.
+	struct FillStats
 	{
-		if (fn_root == "" || fn_cache == "")
-			return "";
-		if (fn_cache.length() <= fn_root.length()
-		    || fn_cache.compare(0, fn_root.length(), fn_root) != 0)
-			return "";
+		uint64_t magic;
+		uint64_t files;
+		uint64_t bytes;
+	};
+	const uint64_t FILL_STATS_MAGIC = 0x52454c494f4e5346ull; // "RELIONSF"
 
-		std::string name = fn_cache.substr(fn_root.length());
-		while (!name.empty() && name[name.length() - 1] == '/')
-			name.erase(name.length() - 1);
-		if (name.empty() || name.find('/') != std::string::npos)
-			return "";
-
-		return fn_root + "." + name + ".fill";
-	}
-
-	int openFillCounter(const FileName &fn)
+	struct FillCounter
 	{
-		if (fn == "")
-			return -1;
-		const int fd = open(fn.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
-		if (fd >= 0)
-			fchmod(fd, 0666); // best effort when several users share the cache
-		return fd;
-	}
+		int fd = -1;
+		FillStats *stats = nullptr;
+		std::string name;
 
-	// Consume complete records up to upto_size, advancing offset. Incomplete
-	// trailing bytes (a torn write can only happen on I/O errors) are left for
-	// the next call.
-	bool readFillRecords(int fd, long int upto_size,
-	                     long int &count, long int &bytes, long int &offset)
-	{
-		std::vector<uint64_t> buf(4096);
-		while (offset + (long int) FILL_RECORD_BYTES <= upto_size)
+		FillCounter() = default;
+		FillCounter(const FillCounter &) = delete;
+		FillCounter &operator=(const FillCounter &) = delete;
+
+		// Release the mapping, descriptor and name even on early returns.
+		~FillCounter()
 		{
-			const size_t want = std::min((size_t) (buf.size() * FILL_RECORD_BYTES),
-			                             (size_t) (upto_size - offset));
-			const ssize_t got = pread(fd, buf.data(), want, offset);
-			if (got <= 0)
-				return false;
-			const size_t nrec = (size_t) got / FILL_RECORD_BYTES;
-			if (nrec == 0)
-				return false;
-			for (size_t i = 0; i < nrec; i++)
-				bytes += (long int) buf[i];
-			count += (long int) nrec;
-			offset += (long int) (nrec * FILL_RECORD_BYTES);
+			if (stats != nullptr)
+				munmap(stats, sizeof(FillStats));
+			if (fd >= 0)
+				close(fd);
+			if (!name.empty())
+				shm_unlink(name.c_str());
 		}
+	};
+
+	uint64_t fnv1a(const std::string &s); // defined below
+
+	std::string fillStatsName(const FileName &fn_cache, const FileName &fn_job)
+	{
+		char name[64];
+		snprintf(name, sizeof(name), "/relion_fill_%016llx",
+		         (unsigned long long) fnv1a(std::string(fn_cache) + "|" + std::string(fn_job)));
+		return name;
+	}
+
+	bool openFillCounter(const FileName &fn_cache, const FileName &fn_job,
+	                     FillCounter &counter)
+	{
+		if (fn_cache == "")
+			return false;
+
+		counter.name = "";
+		const std::string name = fillStatsName(fn_cache, fn_job);
+
+		bool created = false;
+		int fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+		if (fd >= 0)
+			created = true;
+		else if (errno == EEXIST)
+			fd = shm_open(name.c_str(), O_RDWR | O_CLOEXEC, 0666);
+		if (fd < 0)
+			return false;
+		fchmod(fd, 0666); // best effort when several users share the cache
+
+		bool ok = true;
+		if (flock(fd, LOCK_EX) != 0)
+			ok = false;
+		if (ok)
+		{
+			struct stat st;
+			FillStats current;
+			if (fstat(fd, &st) != 0
+			    || (size_t) st.st_size < sizeof(FillStats)
+			    || pread(fd, &current, sizeof(current), 0) != (ssize_t) sizeof(current)
+			    || current.magic != FILL_STATS_MAGIC)
+			{
+				const FillStats init = {FILL_STATS_MAGIC, 0, 0};
+				if (ftruncate(fd, sizeof(FillStats)) != 0
+				    || pwrite(fd, &init, sizeof(init), 0) != (ssize_t) sizeof(init))
+					ok = false;
+			}
+			flock(fd, LOCK_UN);
+		}
+
+		if (!ok)
+		{
+			close(fd);
+			if (created)
+				shm_unlink(name.c_str());
+			return false;
+		}
+
+		void *map = mmap(NULL, sizeof(FillStats), PROT_READ | PROT_WRITE,
+		                 MAP_SHARED, fd, 0);
+		if (map == MAP_FAILED)
+		{
+			close(fd);
+			if (created)
+				shm_unlink(name.c_str());
+			return false;
+		}
+
+		counter.fd = fd;
+		counter.stats = (FillStats *) map;
+		counter.name = name;
 		return true;
 	}
 
-	bool readFillStats(int fd, long int &count, long int &bytes, long int &offset)
+	uint64_t fillFiles(const FillCounter &counter)
 	{
-		struct stat st;
-		if (fd < 0 || fstat(fd, &st) != 0)
-			return false;
-		count = 0;
-		bytes = 0;
-		offset = 0;
-		return readFillRecords(fd, (long int) st.st_size, count, bytes, offset);
+		return (counter.stats == nullptr)
+		     ? 0 : __atomic_load_n(&counter.stats->files, __ATOMIC_RELAXED);
 	}
 
-	bool updateFillStats(int fd, long int &count, long int &bytes, long int &offset)
+	uint64_t fillBytes(const FillCounter &counter)
 	{
-		struct stat st;
-		if (fd < 0 || fstat(fd, &st) != 0)
-			return false;
+		return (counter.stats == nullptr)
+		     ? 0 : __atomic_load_n(&counter.stats->bytes, __ATOMIC_RELAXED);
+	}
 
-		const long int size = (long int) st.st_size;
-		if (size < offset)
-		{
-			// The counter was truncated or replaced; start over.
-			count = 0;
-			bytes = 0;
-			offset = 0;
-		}
-		return readFillRecords(fd, size, count, bytes, offset);
+	void addFillStats(FillCounter &counter, size_t size)
+	{
+		if (counter.stats == nullptr)
+			return;
+		__atomic_fetch_add(&counter.stats->files, 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&counter.stats->bytes, (uint64_t) size, __ATOMIC_RELAXED);
 	}
 
 	// FNV-1a, only used to make sanitized project names unique.
@@ -848,53 +889,6 @@ namespace
 
 		return oldest;
 	}
-
-	// True when fn_lease is the only live lease on this node. Used to decide
-	// whether the append-only fill counter can be restarted safely.
-	bool onlyLiveLeaseIs(const FileName &fn_root, const FileName &fn_lease)
-	{
-		bool saw_ours = false;
-		std::vector<std::string> names;
-		readDir(leasesDir(fn_root), names);
-
-		for (const std::string &name : names)
-		{
-			const FileName fn = leasesDir(fn_root) + name;
-			const int fd = open(fn.c_str(), O_RDONLY | O_CLOEXEC);
-			if (fd < 0)
-				continue;
-			const bool live = !flockNoBlock(fd);
-			close(fd);
-			if (!live)
-				continue;
-			if (fn == fn_lease)
-				saw_ours = true;
-			else
-				return false;
-		}
-		return saw_ours;
-	}
-
-	// Restart the fill-counter history when it has grown large and no other
-	// job is running. Without this the file grows by one record per published
-	// stack forever, and every job start has to sum the whole history.
-	void compactFillCounter(const FileName &fn_fill, const FileName &fn_root,
-	                        const FileName &fn_lease)
-	{
-		const long int compact_above = 1L << 20; // ~131k records
-		if (fn_fill == "")
-			return;
-
-		struct stat st;
-		if (stat(fn_fill.c_str(), &st) != 0 || (long int) st.st_size < compact_above)
-			return;
-		if (!onlyLiveLeaseIs(fn_root, fn_lease))
-			return;
-
-		const int fd = open(fn_fill.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
-		if (fd >= 0)
-			close(fd);
-	}
 }
 
 bool Experiment::getImageNameOnScratch(long int part_id, FileName &fn_img, bool is_ctf_image)
@@ -1093,22 +1087,22 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 	if (scratch_lease_fd < 0)
 		return;
 
-	// Shared cache-wide fill counter (see fillCounterPath()). The baseline is
-	// read before the stat pass; updates then continue from that file offset.
-	const FileName fn_fill_counter = fillCounterPath(fn_scratch_root, fn_scratch);
-	compactFillCounter(fn_fill_counter, fn_scratch_root, fn_scratch_lease);
-	int fill_fd = openFillCounter(fn_fill_counter);
+	// Per-job fill statistics in shared memory (see openFillCounter()).
+	FillCounter fill_counter;
 	long int fill_base_count = 0, fill_base_bytes = 0;
-	long int fill_seen_count = 0, fill_seen_bytes = 0, fill_offset = 0;
 	bool use_fill_counter = false;
 	long int fill_start_ns = 0;
-	if (fill_fd >= 0 && verb > 0)
+	// The pipeline-control output prefix is unique per job and identical on
+	// every rank; it is a ready-made temporary job code. Empty for stand-alone
+	// runs, which then share the cache namespace.
+	const FileName job_code(pipeline_control_outputname);
+	if (openFillCounter(fn_scratch, job_code, fill_counter)
+	    && verb > 0)
 	{
-		use_fill_counter = readFillStats(fill_fd, fill_base_count, fill_base_bytes, fill_offset);
-		fill_seen_count = fill_base_count;
-		fill_seen_bytes = fill_base_bytes;
-		if (use_fill_counter)
-			fill_start_ns = nowNs();
+		fill_base_count = (long int) fillFiles(fill_counter);
+		fill_base_bytes = (long int) fillBytes(fill_counter);
+		use_fill_counter = true;
+		fill_start_ns = nowNs();
 	}
 
 	// One record per distinct source stack, plus the per-particle mapping.
@@ -1404,17 +1398,12 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 	long int fill_total = 0;
 	if (use_fill_counter && n_sync_remaining > 0)
 	{
-		if (!updateFillStats(fill_fd, fill_seen_count, fill_seen_bytes, fill_offset))
-			use_fill_counter = false;
-		else
-		{
-			// Rebase the counter after the re-check: stacks filled by other
-			// ranks before this point are already reflected in n_sync_remaining.
-			fill_base_count = fill_seen_count;
-			fill_base_bytes = fill_seen_bytes;
-			fill_start_ns = nowNs();
-			fill_total = n_sync_remaining;
-		}
+		// Rebase after the re-check: stacks filled by other ranks before this
+		// point are already reflected in n_sync_remaining.
+		fill_base_count = (long int) fillFiles(fill_counter);
+		fill_base_bytes = (long int) fillBytes(fill_counter);
+		fill_start_ns = nowNs();
+		fill_total = n_sync_remaining;
 	}
 	const bool show_progress = (verb > 0 && fill_total > 0);
 	CountProgressBar cache_bar;
@@ -1453,7 +1442,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			if (aborted.load())
 				continue;
 
-			// Official RELION bar, driven by the cache-wide counter. Only one
+			// Official RELION bar, driven by the per-job counter. Only one
 			// thread touches it, and only when the value advances.
 			if (show_progress && isMainOmpThread())
 			{
@@ -1461,17 +1450,17 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 				if (now - last_progress_ns >= 2 * NS_PER_SEC)
 				{
 					last_progress_ns = now;
-					updateFillStats(fill_fd, fill_seen_count, fill_seen_bytes, fill_offset);
 					const long int done = std::min(
-						std::max(fill_seen_count - fill_base_count, (long int) 0),
+						std::max((long int) fillFiles(fill_counter) - fill_base_count,
+						         (long int) 0),
 						fill_total);
 					const long int done_bytes = std::max(
-						fill_seen_bytes - fill_base_bytes, (long int) 0);
+						(long int) fillBytes(fill_counter) - fill_base_bytes, (long int) 0);
 					const double secs = (fill_start_ns > 0)
 					                  ? (double) (now - fill_start_ns) / NS_PER_SEC
 					                  : 0.0;
 					countProgressBarUpdate(cache_bar, (long) done,
-					                       (secs > 0)
+					                       (done_bytes > 0 && secs > 0)
 					                       ? formatSpeed(done_bytes, secs)
 					                       : "");
 				}
@@ -1527,15 +1516,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			                   (size_t) s.size, s.mtime_ns, buf, copy_error))
 			{
 				copied[i] = 1;
-				if (fill_fd >= 0)
-				{
-					const uint64_t record = (uint64_t) s.size;
-					ssize_t wr;
-					do
-					{
-						wr = ::write(fill_fd, &record, sizeof(record));
-					} while (wr < 0 && errno == EINTR);
-				}
+				addFillStats(fill_counter, (size_t) s.size);
 			}
 			else if (verb > 1)
 			{
@@ -1633,15 +1614,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 				                   (size_t) s.size, s.mtime_ns, buf, copy_error))
 				{
 					present[i] = 1;
-					if (fill_fd >= 0)
-					{
-						const uint64_t record = (uint64_t) s.size;
-						ssize_t wr;
-						do
-						{
-							wr = ::write(fill_fd, &record, sizeof(record));
-						} while (wr < 0 && errno == EINTR);
-					}
+					addFillStats(fill_counter, (size_t) s.size);
 				}
 				else if (verb > 1)
 				{
@@ -1688,26 +1661,21 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 	double fill_seconds = 0.0;
 	if (use_fill_counter)
 	{
-		updateFillStats(fill_fd, fill_seen_count, fill_seen_bytes, fill_offset);
-		fill_count = std::max(fill_seen_count - fill_base_count, (long int) 0);
-		fill_bytes = std::max(fill_seen_bytes - fill_base_bytes, (long int) 0);
+		fill_count = std::max(
+			(long int) fillFiles(fill_counter) - fill_base_count, (long int) 0);
+		fill_bytes = std::max(
+			(long int) fillBytes(fill_counter) - fill_base_bytes, (long int) 0);
 		if (fill_start_ns > 0)
 			fill_seconds = (double) (nowNs() - fill_start_ns) / NS_PER_SEC;
-	}
-	if (fill_fd >= 0)
-	{
-		close(fill_fd);
-		fill_fd = -1;
 	}
 
 	if (show_progress)
 	{
-		long int done = std::min(
-			std::max(fill_seen_count - fill_base_count, (long int) 0), fill_total);
+		long int done = std::min(fill_count, fill_total);
 		if (all_cached)
 			done = fill_total; // the cache is complete; cover the rebase window
 		countProgressBarUpdate(cache_bar, (long) done,
-		                       (fill_seconds > 0)
+		                       (fill_bytes > 0 && fill_seconds > 0)
 		                       ? formatSpeed(fill_bytes, fill_seconds)
 		                       : "");
 		if (done < fill_total)
@@ -1780,7 +1748,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			{
 				const long int filled_files = std::min(fill_count, fill_total);
 				std::cout << "; filled " << plural(filled_files, "file")
-				          << " (cache-wide) in " << std::fixed << std::setprecision(1)
+				          << " (job-wide) in " << std::fixed << std::setprecision(1)
 				          << fill_seconds << " s ("
 				          << formatSpeed(fill_bytes, fill_seconds) << ")";
 			}
