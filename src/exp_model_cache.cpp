@@ -43,6 +43,10 @@
 // - space is checked first; the least recently used stacks (by atime) are
 //   removed only when free - keep_free is too small for the new ones
 //
+// Cache-wide fill progress is appended to a hidden counter file at the cache
+// root: each published stack adds its size, so all ranks and jobs on the node
+// can report how much of the shared cache has been filled.
+//
 // Usage is tracked with atime because the cached mtime is the source mtime,
 // which is the hit key. Each operation below documents its syscall cost.
 
@@ -70,6 +74,10 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include "src/exp_model.h"
 
 using namespace gravis;
@@ -77,6 +85,208 @@ using namespace gravis;
 namespace
 {
 	const long int NS_PER_SEC = 1000000000L;
+
+	// Human-readable size for the cache log. RELION prints byte counts in
+	// binary units elsewhere ("Gb"), so these are KiB/MiB/GiB as well.
+	std::string formatBytes(long int nbytes)
+	{
+		const double kb = 1024.0;
+		const double mb = kb * 1024.0;
+		const double gb = mb * 1024.0;
+
+		std::ostringstream os;
+		os << std::fixed << std::setprecision(1);
+		if ((double) nbytes >= gb)
+			os << (double) nbytes / gb << " GB";
+		else if ((double) nbytes >= mb)
+			os << (double) nbytes / mb << " MB";
+		else
+			os << (double) nbytes / kb << " KB";
+		return os.str();
+	}
+
+	std::string formatSpeed(long int nbytes, double seconds)
+	{
+		const double mbps = (seconds > 0)
+		                  ? (double) nbytes / seconds / (1024.0 * 1024.0)
+		                  : 0.0;
+		std::ostringstream os;
+		os << std::fixed;
+		if (mbps >= 10.0)
+			os << std::setprecision(0) << mbps;
+		else
+			os << std::setprecision(1) << mbps;
+		os << " MB/s";
+		return os.str();
+	}
+
+	std::string plural(long int n, const std::string &noun)
+	{
+		return integerToString((int) n) + " " + noun + (n == 1 ? "" : "s");
+	}
+
+	bool isMainOmpThread()
+	{
+#ifdef _OPENMP
+		return omp_get_thread_num() == 0;
+#else
+		return true;
+#endif
+	}
+
+	// Official RELION progress-bar look, but with stack counts instead of the
+	// time estimate: "123/456 stacks ....~~(,_,\"> [oo]".
+	struct CountProgressBar
+	{
+		long total = 0;
+		long last = -1;
+		bool active = false;
+	};
+
+	void countProgressBarInit(CountProgressBar &bar, long total)
+	{
+		bar.total = total;
+		bar.last = -1;
+		bar.active = (total > 0);
+		if (!bar.active)
+			return;
+
+		fprintf(stdout, "0/%ld stacks ", total);
+		fprintf(stdout, "~~(,_,\">");
+		for (int i = 1; i < 10; i++)
+			fprintf(stdout, "      ");
+		fprintf(stdout, "    [oo]");
+		fflush(stdout);
+	}
+
+	void countProgressBarUpdate(CountProgressBar &bar, long done,
+	                            const std::string &speed)
+	{
+		if (!bar.active)
+			return;
+		done = std::min(std::max(done, (long) 0), bar.total);
+		if (done <= bar.last)
+			return;
+		bar.last = done;
+
+		fprintf(stdout, "\r%ld/%ld stacks", done, bar.total);
+		if (!speed.empty())
+			fprintf(stdout, ", %s", speed.c_str());
+		fprintf(stdout, " ");
+		int i = (int) (60 * (1 - (float) (bar.total - done) / bar.total));
+		while (i-- > 0)
+			fprintf(stdout, ".");
+		fprintf(stdout, "~~(,_,\">");
+
+		if (done >= bar.total)
+		{
+			fprintf(stdout, " yum!\n");
+			bar.active = false;
+		}
+		else
+		{
+			i = (int) (60 * (float) (bar.total - done) / bar.total);
+			const char *cheese = "]";
+			if (i >= 3)
+				cheese = "[oo]";
+			else if (i == 2)
+				cheese = "oo]";
+			else if (i == 1)
+				cheese = "o]";
+			while (i-- > 3)
+				fprintf(stdout, " ");
+			fprintf(stdout, "%s", cheese);
+		}
+		fflush(stdout);
+	}
+
+	// Cache-wide fill counter. Every process that publishes a stack appends
+	// one record with the stack size; the progress line reads the file to
+	// report progress across all ranks and jobs that share this node-local
+	// cache. The file is hidden and lives at the cache root, so the LRU walk
+	// (which only descends into project directories) never treats it as a
+	// cache entry.
+	const size_t FILL_RECORD_BYTES = sizeof(uint64_t);
+
+	FileName fillCounterPath(const FileName &fn_root, const FileName &fn_cache)
+	{
+		if (fn_root == "" || fn_cache == "")
+			return "";
+		if (fn_cache.length() <= fn_root.length()
+		    || fn_cache.compare(0, fn_root.length(), fn_root) != 0)
+			return "";
+
+		std::string name = fn_cache.substr(fn_root.length());
+		while (!name.empty() && name[name.length() - 1] == '/')
+			name.erase(name.length() - 1);
+		if (name.empty() || name.find('/') != std::string::npos)
+			return "";
+
+		return fn_root + "." + name + ".fill";
+	}
+
+	int openFillCounter(const FileName &fn)
+	{
+		if (fn == "")
+			return -1;
+		const int fd = open(fn.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+		if (fd >= 0)
+			fchmod(fd, 0666); // best effort when several users share the cache
+		return fd;
+	}
+
+	// Consume complete records up to upto_size, advancing offset. Incomplete
+	// trailing bytes (a torn write can only happen on I/O errors) are left for
+	// the next call.
+	bool readFillRecords(int fd, long int upto_size,
+	                     long int &count, long int &bytes, long int &offset)
+	{
+		std::vector<uint64_t> buf(4096);
+		while (offset + (long int) FILL_RECORD_BYTES <= upto_size)
+		{
+			const size_t want = std::min((size_t) (buf.size() * FILL_RECORD_BYTES),
+			                             (size_t) (upto_size - offset));
+			const ssize_t got = pread(fd, buf.data(), want, offset);
+			if (got <= 0)
+				return false;
+			const size_t nrec = (size_t) got / FILL_RECORD_BYTES;
+			if (nrec == 0)
+				return false;
+			for (size_t i = 0; i < nrec; i++)
+				bytes += (long int) buf[i];
+			count += (long int) nrec;
+			offset += (long int) (nrec * FILL_RECORD_BYTES);
+		}
+		return true;
+	}
+
+	bool readFillStats(int fd, long int &count, long int &bytes, long int &offset)
+	{
+		struct stat st;
+		if (fd < 0 || fstat(fd, &st) != 0)
+			return false;
+		count = 0;
+		bytes = 0;
+		offset = 0;
+		return readFillRecords(fd, (long int) st.st_size, count, bytes, offset);
+	}
+
+	bool updateFillStats(int fd, long int &count, long int &bytes, long int &offset)
+	{
+		struct stat st;
+		if (fd < 0 || fstat(fd, &st) != 0)
+			return false;
+
+		const long int size = (long int) st.st_size;
+		if (size < offset)
+		{
+			// The counter was truncated or replaced; start over.
+			count = 0;
+			bytes = 0;
+			offset = 0;
+		}
+		return readFillRecords(fd, size, count, bytes, offset);
+	}
 
 	// FNV-1a, only used to make sanitized project names unique.
 	uint64_t fnv1a(const std::string &s)
@@ -800,6 +1010,22 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 	if (scratch_lease_fd < 0)
 		return;
 
+	// Shared cache-wide fill counter (see fillCounterPath()). The baseline is
+	// read before the stat pass; updates then continue from that file offset.
+	int fill_fd = openFillCounter(fillCounterPath(fn_scratch_root, fn_scratch));
+	long int fill_base_count = 0, fill_base_bytes = 0;
+	long int fill_seen_count = 0, fill_seen_bytes = 0, fill_offset = 0;
+	bool use_fill_counter = false;
+	long int fill_start_ns = 0;
+	if (fill_fd >= 0 && verb > 0)
+	{
+		use_fill_counter = readFillStats(fill_fd, fill_base_count, fill_base_bytes, fill_offset);
+		fill_seen_count = fill_base_count;
+		fill_seen_bytes = fill_base_bytes;
+		if (use_fill_counter)
+			fill_start_ns = nowNs();
+	}
+
 	// One record per distinct source stack, plus the per-particle mapping.
 	struct SourceStack
 	{
@@ -808,6 +1034,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		long int size = 0;
 		long int mtime_ns = 0;
 		bool stat_ok = false;
+		bool is_ctf = false; // rlnCtfImage volume rather than particle data
 	};
 
 	std::vector<SourceStack> stacks;
@@ -818,7 +1045,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 	// Map a source stack to its cache entry; -1 means it is not cached (missing
 	// file or unsupported format). Different spellings that resolve to the same
 	// canonical file share one entry.
-	auto cacheEntryFor = [&](const FileName &fn_stack, bool file_is_3D) -> int32_t
+	auto cacheEntryFor = [&](const FileName &fn_stack, bool file_is_3D, bool is_ctf) -> int32_t
 	{
 		const FileName clean = fn_stack.removeFileFormat();
 		const auto known = index_of_name.find(clean);
@@ -840,6 +1067,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 				SourceStack s;
 				s.clean = canonical;
 				s.mirror = mirror;
+				s.is_ctf = is_ctf;
 				stacks.push_back(s);
 				index_of_mirror.emplace(mirror, entry);
 			}
@@ -858,7 +1086,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		else if (imgno < 1)
 			imgno = 1;
 
-		source_of_particle[p] = cacheEntryFor(fn_stack, is_3D);
+		source_of_particle[p] = cacheEntryFor(fn_stack, is_3D, false);
 		scratch_imgno_of_particle[p] = (int32_t) imgno;
 	}
 
@@ -879,7 +1107,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			long int ctf_imgno = 0;
 			ctf_stack.decompose(ctf_imgno, ctf_stack);
 
-			scratch_ctf_entry_of_particle[p] = cacheEntryFor(ctf_stack, true);
+			scratch_ctf_entry_of_particle[p] = cacheEntryFor(ctf_stack, true, true);
 			scratch_ctf_imgno_of_particle[p] = (ctf_imgno > 0) ? (int32_t) ctf_imgno : 0;
 		}
 	}
@@ -918,13 +1146,51 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		}
 	}
 
+	// Totals and pre-copy cache state for the log. Files whose source could
+	// not be stat'ed have no size and are reported separately.
+	long int n_data_files = 0, n_ctf_files = 0;
+	long int n_data_cached_before = 0, n_ctf_cached_before = 0;
+	long int n_unavailable = 0;
+	long int total_bytes = 0;
+	for (long int i = 0; i < n_stacks; i++)
+	{
+		const SourceStack &s = stacks[i];
+		if (s.is_ctf)
+			n_ctf_files++;
+		else
+			n_data_files++;
+
+		if (!s.stat_ok)
+		{
+			n_unavailable++;
+			continue;
+		}
+		total_bytes += s.size;
+		if (present[i])
+		{
+			if (s.is_ctf)
+				n_ctf_cached_before++;
+			else
+				n_data_cached_before++;
+		}
+	}
+
+	const bool cache_ctf = (is_3D && do_ctf_image);
+	const std::string data_noun = is_tomo ? "tilt-series stack"
+	                            : (is_3D ? "volume file" : "image stack");
+
 	long int needed_bytes = 0;
+	long int n_data_to_sync = 0, n_ctf_to_sync = 0;
 	std::vector<long int> to_sync;
 	for (long int i = 0; i < n_stacks; i++)
 	{
 		if (!stacks[i].stat_ok || present[i])
 			continue;
 		needed_bytes += stacks[i].size;
+		if (stacks[i].is_ctf)
+			n_ctf_to_sync++;
+		else
+			n_data_to_sync++;
 		to_sync.push_back(i);
 	}
 
@@ -958,18 +1224,82 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		available = 0;
 
 	std::vector<int> sync;
-	long int n_skipped = 0;
+	long int sync_bytes = 0;
+	long int n_data_sync = 0, n_ctf_sync = 0;
 	for (long int i : to_sync)
 	{
 		SourceStack &s = stacks[i];
 		if (s.size < 0 || (long int) s.size > available)
-		{
-			n_skipped++;
 			continue;
-		}
 		available -= s.size;
+		sync_bytes += s.size;
+		if (s.is_ctf)
+			n_ctf_sync++;
+		else
+			n_data_sync++;
 		sync.push_back((int) i);
 	}
+
+	if (verb > 0)
+	{
+		std::cout << " + Scratch cache: " << plural(n_part, "particle")
+		          << " in " << plural(n_data_files, data_noun);
+		if (cache_ctf)
+			std::cout << " + " << plural(n_ctf_files, "CTF image");
+		std::cout << " (" << formatBytes(total_bytes) << ")" << std::endl;
+
+		std::cout << " + Scratch cache: already cached: "
+		          << plural(n_data_cached_before, data_noun);
+		if (cache_ctf)
+			std::cout << " + " << plural(n_ctf_cached_before, "CTF image");
+
+		if (sync.size() < to_sync.size())
+		{
+			std::cout << "; space is short: only " << sync.size() << " of "
+			          << to_sync.size() << " missing files ("
+			          << formatBytes(sync_bytes);
+			if (cache_ctf)
+				std::cout << ": " << plural(n_data_sync, data_noun)
+				          << " + " << plural(n_ctf_sync, "CTF image");
+			std::cout << ") fit; "
+			          << plural((long int) (to_sync.size() - sync.size()), "file")
+			          << " will be read from source";
+		}
+		else if (sync.empty())
+			std::cout << "; nothing to copy";
+		else if (cache_ctf)
+			std::cout << "; to copy: " << plural((long int) sync.size(), "file")
+			          << " (" << formatBytes(sync_bytes) << ": "
+			          << plural(n_data_to_sync, data_noun) << " + "
+			          << plural(n_ctf_to_sync, "CTF image") << ")";
+		else
+			std::cout << "; to copy: " << plural((long int) sync.size(), data_noun)
+			          << " (" << formatBytes(sync_bytes) << ")";
+
+		std::cout << "; " << formatBytes(free_bytes) << " free";
+		if (keep_bytes > 0)
+			std::cout << " (reserving " << formatBytes(keep_bytes) << ")";
+		if (n_unavailable > 0)
+			std::cout << "; " << plural(n_unavailable, "file")
+			          << " unavailable on source";
+		std::cout << std::endl;
+	}
+
+	// Total for the official progress bar: stacks missing at baseline. Other
+	// ranks may have published some while our stat pass was running; counting
+	// those too keeps the bar and the shared counter on the same base.
+	long int fill_total = 0;
+	if (use_fill_counter && !sync.empty())
+	{
+		updateFillStats(fill_fd, fill_seen_count, fill_seen_bytes, fill_offset);
+		const long int published_during_stat =
+			std::max(fill_seen_count - fill_base_count, (long int) 0);
+		fill_total = (long int) sync.size() + published_during_stat;
+	}
+	const bool show_progress = (verb > 0 && fill_total > 0);
+	CountProgressBar cache_bar;
+	if (show_progress)
+		countProgressBarInit(cache_bar, (long) fill_total);
 
 	if (!sync.empty())
 	{
@@ -987,8 +1317,8 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 
 	std::vector<char> copied(n_stacks, 0);
 	std::vector<char> busy(n_stacks, 0);
-	std::atomic<long int> n_synced_atomic(0);
-	std::atomic<long int> bytes_synced_atomic(0);
+
+	long int last_progress_ns = nowNs();
 
 	#pragma omp parallel
 	{
@@ -997,6 +1327,30 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		#pragma omp for schedule(dynamic, 1)
 		for (long int k = 0; k < (long int) sync.size(); k++)
 		{
+			// Official RELION bar, driven by the cache-wide counter. Only one
+			// thread touches it, and only when the value advances.
+			if (show_progress && isMainOmpThread())
+			{
+				const long int now = nowNs();
+				if (now - last_progress_ns >= 2 * NS_PER_SEC)
+				{
+					last_progress_ns = now;
+						updateFillStats(fill_fd, fill_seen_count, fill_seen_bytes, fill_offset);
+						const long int done = std::min(
+							std::max(fill_seen_count - fill_base_count, (long int) 0),
+							fill_total);
+						const long int done_bytes = std::max(
+							fill_seen_bytes - fill_base_bytes, (long int) 0);
+						const double secs = (fill_start_ns > 0)
+						                  ? (double) (now - fill_start_ns) / NS_PER_SEC
+						                  : 0.0;
+						countProgressBarUpdate(cache_bar, (long) done,
+						                       (secs > 0)
+						                       ? formatSpeed(done_bytes, secs)
+						                       : "");
+				}
+			}
+
 			const int i = sync[k];
 			const SourceStack &s = stacks[i];
 
@@ -1034,8 +1388,15 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			                   (size_t) s.size, s.mtime_ns, buf))
 			{
 				copied[i] = 1;
-				n_synced_atomic.fetch_add(1);
-				bytes_synced_atomic.fetch_add(s.size);
+				if (fill_fd >= 0)
+				{
+					const uint64_t record = (uint64_t) s.size;
+					ssize_t wr;
+					do
+					{
+						wr = ::write(fill_fd, &record, sizeof(record));
+					} while (wr < 0 && errno == EINTR);
+				}
 			}
 		}
 	}
@@ -1060,17 +1421,123 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 
 	for (const int i : sync)
 	{
-		if (!copied[i])
+		if (copied[i])
+			present[i] = 1;
+	}
+
+	// Retry stacks that are still missing: another rank may have been copying
+	// them, or the first attempt hit a transient I/O error. The source is
+	// assumed immutable while the job runs, so the original size/mtime stamp
+	// remains the hit key.
+	std::vector<int> retry;
+	for (const int i : sync)
+		if (!present[i])
+			retry.push_back(i);
+
+	for (int attempt = 0; attempt < 3 && !retry.empty(); attempt++)
+	{
+		::sleep(1);
+
+		#pragma omp parallel
 		{
+			std::vector<char> buf;
+
+			#pragma omp for schedule(dynamic, 1)
+			for (long int r = 0; r < (long int) retry.size(); r++)
+			{
+				const int i = retry[r];
+				SourceStack &s = stacks[i];
+
+				const FileStamp dst = statFile(s.mirror);
+				if (matchesSource(dst, s.size, s.mtime_ns))
+				{
+					bool usable = touchAtime(s.mirror);
+					if (!usable)
+					{
+						const FileStamp again = statFile(s.mirror);
+						usable = matchesSource(again, s.size, s.mtime_ns);
+					}
+					if (usable)
+						present[i] = 1;
+					continue;
+				}
+
+				const FileName fn_tmp = claimPath(s.mirror);
+				const int fd = claimEntry(fn_tmp);
+				if (fd < 0)
+					continue;
+
+				if (copyWholeStack(s.clean, fn_tmp, fd, s.mirror,
+				                   (size_t) s.size, s.mtime_ns, buf))
+				{
+					present[i] = 1;
+					if (fill_fd >= 0)
+					{
+						const uint64_t record = (uint64_t) s.size;
+						ssize_t wr;
+						do
+						{
+							wr = ::write(fill_fd, &record, sizeof(record));
+						} while (wr < 0 && errno == EINTR);
+					}
+				}
+			}
+		}
+
+		std::vector<int> still;
+		for (const int i : retry)
 			if (!present[i])
-				n_skipped++;
+				still.push_back(i);
+		retry.swap(still);
+	}
+
+	// Final snapshot of the shared cache. Another rank may have published a
+	// stack after the re-check above; using it here keeps the reported cache
+	// state and the per-particle mapping consistent.
+	for (const int i : sync)
+	{
+		if (present[i])
 			continue;
+		const FileStamp st = statFile(stacks[i].mirror);
+		if (!matchesSource(st, stacks[i].size, stacks[i].mtime_ns))
+			continue;
+		if (!touchAtime(stacks[i].mirror))
+		{
+			const FileStamp again = statFile(stacks[i].mirror);
+			if (!matchesSource(again, stacks[i].size, stacks[i].mtime_ns))
+				continue;
 		}
 		present[i] = 1;
 	}
 
-	const long int n_synced = n_synced_atomic.load();
-	const long int bytes_synced = bytes_synced_atomic.load();
+	long int fill_count = 0, fill_bytes = 0;
+	double fill_seconds = 0.0;
+	if (use_fill_counter)
+	{
+		updateFillStats(fill_fd, fill_seen_count, fill_seen_bytes, fill_offset);
+		fill_count = std::max(fill_seen_count - fill_base_count, (long int) 0);
+		fill_bytes = std::max(fill_seen_bytes - fill_base_bytes, (long int) 0);
+		if (fill_start_ns > 0)
+			fill_seconds = (double) (nowNs() - fill_start_ns) / NS_PER_SEC;
+	}
+	if (fill_fd >= 0)
+	{
+		close(fill_fd);
+		fill_fd = -1;
+	}
+
+	if (show_progress)
+	{
+		const long int done = std::min(
+			std::max(fill_seen_count - fill_base_count, (long int) 0), fill_total);
+			countProgressBarUpdate(cache_bar, (long) done,
+			                       (fill_seconds > 0)
+			                       ? formatSpeed(fill_bytes, fill_seconds)
+			                       : "");
+		if (done < fill_total)
+			fprintf(stdout, "\n");
+		fflush(stdout);
+	}
 
 	scratch_entry_paths.assign(n_stacks, "");
 	for (long int i = 0; i < n_stacks; i++)
@@ -1078,27 +1545,91 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			scratch_entry_paths[i] = stacks[i].mirror;
 
 	long int n_cached_particles = 0;
+	long int n_cached_ctf_particles = 0;
+	long int n_full_particles = 0;
 	for (long int p = 0; p < n_part; p++)
 	{
 		scratch_entry_of_particle[p] = source_of_particle[p];
 		const int32_t i = scratch_entry_of_particle[p];
-		if (i >= 0 && scratch_entry_paths[i] != "")
+		const bool data_cached = (i >= 0 && scratch_entry_paths[i] != "");
+
+		bool ctf_cached = true;
+		if (cache_ctf)
+		{
+			const int32_t c = scratch_ctf_entry_of_particle[p];
+			ctf_cached = (c >= 0 && scratch_entry_paths[c] != "");
+			if (ctf_cached)
+				n_cached_ctf_particles++;
+		}
+
+		if (data_cached)
 			n_cached_particles++;
+		if (data_cached && ctf_cached)
+			n_full_particles++;
+	}
+
+	long int n_data_cached_final = 0, n_ctf_cached_final = 0;
+	long int cached_bytes_final = 0;
+	for (long int i = 0; i < n_stacks; i++)
+	{
+		if (!present[i])
+			continue;
+		cached_bytes_final += stacks[i].size;
+		if (stacks[i].is_ctf)
+			n_ctf_cached_final++;
+		else
+			n_data_cached_final++;
 	}
 
 	nr_on_scratch = n_cached_particles;
 
 	if (verb > 0)
 	{
-		const double gb = 1024.0 * 1024 * 1024;
-		std::cout << " + Scratch cache: " << nr_on_scratch << " of " << n_part
-		          << " particles are read from " << fn_scratch << "."
-		          << std::endl;
-		std::ostringstream extra;
-		extra << " + Scratch cache: " << n_stacks << " stacks, " << n_synced
-		      << " copied (" << std::fixed << std::setprecision(2)
-		      << (double) bytes_synced / gb << " Gb), " << n_skipped
-		      << " not cached, " << n_removed << " removed (LRU).";
-		std::cout << extra.str() << std::endl;
+		const long int n_data_missing = n_data_files - n_data_cached_final;
+		const long int n_ctf_missing = n_ctf_files - n_ctf_cached_final;
+		const long int n_not_cached = n_data_missing + n_ctf_missing;
+		const long int n_cached_files = n_data_cached_final + n_ctf_cached_final;
+
+		if (!sync.empty() || n_not_cached > 0)
+		{
+			std::cout << " + Scratch cache: ";
+			if (n_not_cached == 0)
+				std::cout << "all " << n_stacks << " files cached";
+			else
+				std::cout << n_cached_files << " of " << n_stacks << " files cached";
+			std::cout << " (" << formatBytes(cached_bytes_final) << ")";
+			if (!sync.empty() && use_fill_counter && fill_count > 0 && fill_seconds > 0)
+				std::cout << "; filled " << plural(fill_count, "file")
+				          << " in " << std::fixed << std::setprecision(1)
+				          << fill_seconds << " s ("
+				          << formatSpeed(fill_bytes, fill_seconds) << ")";
+			if (n_not_cached > 0)
+			{
+				std::cout << "; " << n_not_cached << " not cached ("
+				          << plural(n_data_missing, data_noun);
+				if (cache_ctf)
+					std::cout << " + " << plural(n_ctf_missing, "CTF image");
+				std::cout << ")";
+			}
+			std::cout << "; " << n_removed << " removed (LRU)" << std::endl;
+		}
+
+		if (n_part > 0)
+		{
+			std::cout << " + Scratch cache: ";
+			if (n_full_particles == n_part)
+				std::cout << "all " << n_part << " particles read from cache";
+			else
+			{
+				std::cout << n_full_particles << " of " << n_part
+				          << " particles fully cached";
+				if (cache_ctf)
+					std::cout << " (data: " << n_cached_particles
+					          << ", CTF: " << n_cached_ctf_particles << ")";
+				std::cout << "; " << (n_part - n_full_particles)
+				          << " read at least partially from source";
+			}
+			std::cout << std::endl;
+		}
 	}
 }

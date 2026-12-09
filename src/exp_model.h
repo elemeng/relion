@@ -266,7 +266,7 @@ public:
 	// particle data above. Zero for whole-file CTF volumes.
 	std::vector<int32_t> scratch_ctf_imgno_of_particle;
 
-	// Number of particles this process reads from the scratch cache
+	// Number of particles whose particle data is read from the scratch cache
 	long int nr_on_scratch;
 
 	// Lease on this node's cache; -1 when this process does not hold one.
