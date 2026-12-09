@@ -262,6 +262,10 @@ public:
 	// or -1. Only used for 3D CTF correction (rlnCtfImage).
 	std::vector<int32_t> scratch_ctf_entry_of_particle;
 
+	// Per particle: image number within the cached CTF stack, as for the
+	// particle data above. Zero for whole-file CTF volumes.
+	std::vector<int32_t> scratch_ctf_imgno_of_particle;
+
 	// Number of particles this process reads from the scratch cache
 	long int nr_on_scratch;
 
@@ -305,6 +309,7 @@ public:
 		scratch_imgno_of_particle.clear();
 		scratch_entry_paths.clear();
 		scratch_ctf_entry_of_particle.clear();
+		scratch_ctf_imgno_of_particle.clear();
 		nr_on_scratch = 0;
 		scratch_lease_fd = -1;
 		fn_scratch_lease = "";

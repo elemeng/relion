@@ -926,3 +926,130 @@ TEST_CASE("a live claim is skipped and a stale claim is stolen", "[scratch]")
 		REQUIRE(sameBytes(wholeFile(path), wholeFile(stack)));
 	}
 }
+
+TEST_CASE("format suffixes share one cache entry", "[scratch]")
+{
+	TempDir tmp;
+	const std::string scratch = tmp.path + "/scratch";
+	const std::string stack = tmp.path + "/stack.mrcs";
+
+	std::vector<float> data(2 * 4 * 4, 4.0f);
+	writeFloatStack(stack, 4, 4, 2, data);
+
+	Experiment exp;
+	exp.is_3D = false;
+	exp.is_tomo = false;
+
+	// The same file named with and without an explicit format specifier.
+	const char *names[2] = {"1@", "2@"};
+	for (int i = 0; i < 2; i++)
+	{
+		ExpParticle particle;
+		particle.id = i;
+		particle.name = std::string(names[i]) + stack + (i == 0 ? "" : ":mrcs");
+		particle.optics_group = 0;
+		particle.group_id = 0;
+		particle.optics_group_id = i;
+		exp.particles.push_back(particle);
+		exp.sorted_idx.push_back(i);
+	}
+
+	TestCacheOptions opts;
+	opts.keep_free_Gb = 0;
+	prepare(exp, scratch, "testcache", opts);
+
+	REQUIRE(exp.nr_on_scratch == 2);
+	REQUIRE(countCacheFiles(scratch, "testcache") == 1);
+	REQUIRE(cachedFile(exp, 0) == cachedFile(exp, 1));
+	REQUIRE(cachedImage(exp, 0) == "1@" + cachedFile(exp, 0));
+	REQUIRE(cachedImage(exp, 1) == "2@" + cachedFile(exp, 0));
+	REQUIRE(sameBytes(wholeFile(cachedFile(exp, 0)), wholeFile(stack)));
+}
+
+TEST_CASE("paths containing .. are read from the source", "[scratch]")
+{
+	TempDir tmp;
+	const std::string scratch = tmp.path + "/scratch";
+	const std::string stack = tmp.path + "/stack.mrcs";
+
+	std::vector<float> data(1 * 4 * 4, 6.0f);
+	writeFloatStack(stack, 4, 4, 1, data);
+	std::filesystem::create_directories(tmp.path + "/sub");
+	CwdGuard cwd(tmp.path + "/sub");
+
+	Experiment exp;
+	exp.is_3D = false;
+	exp.is_tomo = false;
+
+	ExpParticle particle;
+	particle.id = 0;
+	particle.name = "../stack.mrcs";
+	particle.optics_group = 0;
+	particle.group_id = 0;
+	particle.optics_group_id = 0;
+	exp.particles.push_back(particle);
+	exp.sorted_idx.push_back(0);
+
+	TestCacheOptions opts;
+	opts.keep_free_Gb = 0;
+	prepare(exp, scratch, "testcache", opts);
+
+	// Lexical ".." normalisation would be wrong with symlinks, so this stack
+	// is not mirrored and the reader keeps using the source path.
+	REQUIRE(exp.nr_on_scratch == 0);
+	REQUIRE(countCacheFiles(scratch, "testcache") == 0);
+	FileName fn;
+	REQUIRE_FALSE(exp.getImageNameOnScratch(0, fn));
+}
+
+TEST_CASE("CTF volumes named as slices keep their slice number", "[scratch]")
+{
+	TempDir tmp;
+	const std::string scratch = tmp.path + "/scratch";
+	const std::string vol0 = tmp.path + "/vol0.mrc";
+	const std::string vol1 = tmp.path + "/vol1.mrc";
+	const std::string ctf_stack = tmp.path + "/ctfstack.mrc";
+
+	std::vector<float> d0(4 * 4 * 3, 1.0f);
+	std::vector<float> d1(4 * 4 * 3, 2.0f);
+	std::vector<float> c0(4 * 4 * 3, -1.0f);
+	std::vector<float> c1(4 * 4 * 3, -2.0f);
+	std::vector<float> ctf_data(c0);
+	ctf_data.insert(ctf_data.end(), c1.begin(), c1.end());
+	writeFloatStack(vol0, 4, 4, 3, d0);
+	writeFloatStack(vol1, 4, 4, 3, d1);
+	writeFloatStack(ctf_stack, 4, 4, 6, ctf_data); // two 3D volumes in one file
+
+	Experiment exp;
+	exp.is_3D = true;
+	exp.is_tomo = false;
+
+	for (int i = 0; i < 2; i++)
+	{
+		ExpParticle particle;
+		particle.id = i;
+		particle.name = (i == 0) ? vol0 : vol1;
+		particle.optics_group = 0;
+		particle.group_id = 0;
+		particle.optics_group_id = i;
+		exp.particles.push_back(particle);
+		exp.sorted_idx.push_back(i);
+	}
+	exp.MDimg.addObject();
+	exp.MDimg.setValue(EMDL_CTF_IMAGE, "1@" + ctf_stack, 0);
+	exp.MDimg.addObject();
+	exp.MDimg.setValue(EMDL_CTF_IMAGE, "2@" + ctf_stack, 1);
+
+	TestCacheOptions opts;
+	opts.keep_free_Gb = 0;
+	prepare(exp, scratch, "testcache", opts, true);
+
+	REQUIRE(exp.nr_on_scratch == 2);
+	REQUIRE(countCacheFiles(scratch, "testcache") == 3); // two volumes + one CTF stack
+
+	const std::string ctf_path = cachedFile(cachedCtf(exp, 0));
+	REQUIRE(cachedFile(cachedCtf(exp, 1)) == ctf_path);
+	REQUIRE(cachedCtf(exp, 0) == "1@" + ctf_path);
+	REQUIRE(cachedCtf(exp, 1) == "2@" + ctf_path);
+	REQUIRE(sameBytes(wholeFile(ctf_path), wholeFile(ctf_stack)));
+}

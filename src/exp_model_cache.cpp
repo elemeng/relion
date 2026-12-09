@@ -20,27 +20,31 @@
 
 // Scratch-disk caching of particle stacks.
 //
-// The cache is a mirror of the source tree:
+// The cache mirrors the source tree:
 //
 //   <scratch_dir>/relion_volatile/<project>/<relative source path>
 //   <scratch_dir>/relion_volatile/<project>/_absolute/<absolute source path>
 //
-// A whole stack is copied verbatim with copy_file_range() (8 MB read/write
+// A whole stack is copied verbatim with copy_file_range() (16 MB read/write
 // fallback), keeping the bytes, the slice numbering and the source mtime. A
-// cached stack is a hit when its size and mtime are exactly those of the
-// source; anything else is copied again. The reader selects slices with the usual "<imgno>@<stack>"
-// mechanism, so a job that uses several slices of one stack opens that stack
-// once.
+// cached stack is a hit when its size and nanosecond mtime are exactly those
+// of the source; anything else is copied again. The reader selects slices with
+// the usual "<imgno>@<stack>" mechanism, so a job that uses several slices of
+// one stack opens that stack once. Source paths containing ".." are not
+// mirrored: normalising them lexically is wrong in the presence of symlinks,
+// so those stacks are read from their source instead.
 //
-// Space is managed by least-recently-used deletion: every job touches the
-// atime of the cached stacks it uses, and when the new stacks do not fit,
-// the oldest atimes are removed first. Nothing is deleted while there is
-// enough space. This is deliberately simple: there are no per-stack claims
-// or leases, so two jobs may copy the same stack concurrently (each writes
-// its own temporary file and publishes with an atomic rename), and a very old
-// atime can be removed even if a job that started earlier is still reading
-// it. The cached mtime is the source mtime, which is why usage is tracked
-// with atime.
+// Concurrent jobs share one cache:
+//
+// - every process holds an flock lease while it runs; LRU eviction never
+//   removes a stack used after the oldest live lease started
+// - one job copies a given stack; the others see its ".tmp" claim, skip that
+//   copy and re-check the published file after the copy phase
+// - space is checked first; the least recently used stacks (by atime) are
+//   removed only when free - keep_free is too small for the new ones
+//
+// Usage is tracked with atime because the cached mtime is the source mtime,
+// which is the hit key. Each operation below documents its syscall cost.
 
 #include <algorithm>
 #include <atomic>
@@ -152,10 +156,11 @@ namespace
 
 	bool makeDir(const FileName &fn, mode_t mode)
 	{
-		if (mkdir(fn.c_str(), mode) != 0 && errno != EEXIST)
-			return false;
-		chmod(fn.c_str(), mode);
-		return true;
+		// Honour the user's umask: the cache is data the job reads back, so it
+		// must not become more permissive than the files the job creates.
+		if (mkdir(fn.c_str(), mode) == 0)
+			return true;
+		return errno == EEXIST && isDir(fn);
 	}
 
 	bool makeDirPath(const FileName &fn, mode_t mode)
@@ -200,6 +205,7 @@ namespace
 	{
 		char nodename[64] = "undefined";
 		gethostname(nodename, sizeof(nodename));
+		nodename[sizeof(nodename) - 1] = '\0'; // gethostname need not terminate
 		return std::string(nodename);
 	}
 
@@ -233,8 +239,8 @@ namespace
 	}
 
 	// Turn a STAR path into its mirrored cache path under fn_project. Returns
-	// an empty name when the path cannot be mirrored exactly: "..", ".",
-	// doubled slashes, a non-CLEAN path, or an extension the RELION reader
+	// an empty name when the path cannot be mirrored exactly: "..", a
+	// non-CLEAN path, a reserved component, or an extension the RELION reader
 	// would misinterpret.
 	FileName mirrorPath(const FileName &fn_project, const FileName &fn_source, bool is_3D)
 	{
@@ -259,19 +265,19 @@ namespace
 
 			if (comp.empty() || comp == ".")
 				continue;
+			// ".." cannot be normalised without resolving symlinks.
 			if (comp == "..")
-			{
-				if (!parts.empty())
-					parts.pop_back();
-				else
-					parts.push_back("_up");
-				continue;
-			}
+				return "";
 
 			parts.push_back(comp);
 		}
 
 		if (parts.empty() || parts.back().length() > 200)
+			return "";
+
+		// "_absolute" is how absolute paths are marked; a relative path that
+		// starts with it would collide with them.
+		if (!absolute && parts[0] == "_absolute")
 			return "";
 
 		FileName rel;
@@ -307,12 +313,9 @@ namespace
 	{
 		for (int attempt = 0; attempt < 2; attempt++)
 		{
-			const int fd = open(fn_tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
+			const int fd = open(fn_tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
 			if (fd >= 0)
-			{
-				fchmod(fd, 0666);
 				return fd;
-			}
 			if (errno != EEXIST)
 				return -2;
 
@@ -512,14 +515,9 @@ namespace
 
 			const FileStamp stamp = stampOf(st);
 
-			// Hidden temporary files are ours; remove the stale ones.
+			// Hidden files belong to the file system (.nfs*), not to the cache.
 			if (!name.empty() && name[0] == '.')
-			{
-				if (name.find(".reliontmp.") != std::string::npos
-				    && now_ns - stamp.mtime_ns > 3600L * NS_PER_SEC)
-					unlink(fn.c_str());
 				continue;
-			}
 			if (name.length() >= 4 && name.compare(name.length() - 4, 4, ".tmp") == 0)
 			{
 				// A claim from a job that died.
@@ -569,11 +567,19 @@ namespace
 		{
 			if (free_bytes >= target)
 				break;
-			if (item.atime_ns >= protected_ns)
+			// The snapshot was taken before sorting; another job may have used
+			// this stack in the meantime. Re-stat so a fresh atime protects it.
+			const FileStamp st = statFile(item.fn);
+			if (!st.ok)
+			{
+				free_bytes += item.size; // already gone
+				continue;
+			}
+			if (st.atime_ns >= protected_ns)
 				continue;
 			if (unlink(item.fn.c_str()) == 0)
 			{
-				free_bytes += item.size;
+				free_bytes += (long int) st.size;
 				n_removed++;
 			}
 		}
@@ -592,7 +598,7 @@ namespace
 		for (const std::string &name : names)
 		{
 			const FileName fn = leasesDir(fn_root) + name;
-			const int fd = open(fn.c_str(), O_RDONLY);
+			const int fd = open(fn.c_str(), O_RDONLY | O_CLOEXEC);
 			if (fd < 0)
 				continue;
 
@@ -628,7 +634,8 @@ bool Experiment::getImageNameOnScratch(long int part_id, FileName &fn_img, bool 
 	if (is_ctf_image)
 	{
 		// 3D CTF volumes have their own per-particle mapping.
-		if (part_id < 0 || part_id >= (long int) scratch_ctf_entry_of_particle.size())
+		if (part_id < 0 || part_id >= (long int) scratch_ctf_entry_of_particle.size()
+		    || part_id >= (long int) scratch_ctf_imgno_of_particle.size())
 			return false;
 		const int32_t entry = scratch_ctf_entry_of_particle[part_id];
 		if (entry < 0 || entry >= (long int) scratch_entry_paths.size())
@@ -636,7 +643,12 @@ bool Experiment::getImageNameOnScratch(long int part_id, FileName &fn_img, bool 
 		const FileName &path = scratch_entry_paths[entry];
 		if (path == "")
 			return false;
-		fn_img = path;
+
+		const int32_t imgno = scratch_ctf_imgno_of_particle[part_id];
+		if (imgno > 0)
+			fn_img = integerToString((int) imgno) + "@" + path;
+		else
+			fn_img = path;
 		return true;
 	}
 
@@ -668,6 +680,20 @@ bool Experiment::getImageNameOnScratch(long int part_id, FileName &fn_img, bool 
 
 void Experiment::setScratchDirectory(FileName _fn_scratch, FileName _project, int verb)
 {
+	// Deriving the paths again must not leave a previous lease or mapping behind.
+	closeScratchCache();
+	fn_scratch = "";
+	fn_scratch_root = "";
+	scratch_entry_of_particle.clear();
+	scratch_imgno_of_particle.clear();
+	scratch_entry_paths.clear();
+	scratch_ctf_entry_of_particle.clear();
+	scratch_ctf_imgno_of_particle.clear();
+	nr_on_scratch = 0;
+
+	if (_fn_scratch == "")
+		return;
+
 	fn_scratch_root = cacheRoot(_fn_scratch);
 
 	FileName project = _project;
@@ -724,29 +750,35 @@ void Experiment::openScratchCache()
 	// removes a stack this job may read.
 	static std::atomic<long int> lease_counter(0);
 	const long int start = (long int) time(NULL);
-	const FileName fn_lease = leasesDir(fn_scratch_root) + hostName() + "."
-	                        + integerToString((int) getpid()) + "."
-	                        + integerToString(lease_counter.fetch_add(1)) + "."
-	                        + integerToString(start);
-
-	// A sweeper may remove the file between its creation and our lock; the
-	// link count catches that and the file is recreated.
+	FileName fn_lease;
 	int fd = -1;
 	for (int attempt = 0; ; attempt++)
 	{
-		fd = open(fn_lease.c_str(), O_RDWR | O_CREAT, 0666);
+		if (attempt > 8)
+			REPORT_ERROR("ERROR: cannot keep a lease in " + leasesDir(fn_scratch_root));
+
+		// A new name on every attempt: a sweeper may have taken the file
+		// between its creation and our flock().
+		fn_lease = leasesDir(fn_scratch_root) + hostName() + "."
+		         + integerToString((int) getpid()) + "."
+		         + integerToString(lease_counter.fetch_add(1)) + "."
+		         + integerToString(start);
+
+		fd = open(fn_lease.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
 		if (fd < 0)
 			REPORT_ERROR("ERROR: cannot create the scratch lease " + fn_lease);
-		fchmod(fd, 0666);
 		if (!flockNoBlock(fd))
-			REPORT_ERROR("ERROR: cannot lock the scratch lease " + fn_lease);
+		{
+			close(fd);
+			continue;
+		}
 
+		// The sweeper may have removed the file after it appeared but before we
+		// locked it; such a lease would protect nothing.
 		struct stat st;
 		if (fstat(fd, &st) == 0 && st.st_nlink > 0)
 			break;
 		close(fd);
-		if (attempt >= 8)
-			REPORT_ERROR("ERROR: cannot keep a lease on " + fn_lease);
 	}
 
 	scratch_lease_fd = fd;
@@ -775,6 +807,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 	scratch_imgno_of_particle.assign(n_part, 0);
 	scratch_entry_paths.clear();
 	scratch_ctf_entry_of_particle.assign(n_part, -1);
+	scratch_ctf_imgno_of_particle.assign(n_part, 0);
 	nr_on_scratch = 0;
 
 	if (fn_scratch == "")
@@ -808,12 +841,15 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		else if (imgno < 1)
 			imgno = 1;
 
-		const auto ins = index_of.emplace(fn_stack, (int32_t) stacks.size());
+		// The cleaned path is the cache identity: "stack.mrcs" and
+		// "stack.mrcs:mrcs" are the same file and share one entry.
+		const FileName clean = fn_stack.removeFileFormat();
+		const auto ins = index_of.emplace(clean, (int32_t) stacks.size());
 		if (ins.second)
 		{
 			SourceStack s;
-			s.clean = fn_stack.removeFileFormat();
-			s.mirror = mirrorPath(fn_scratch, s.clean, is_3D);
+			s.clean = clean;
+			s.mirror = mirrorPath(fn_scratch, clean, is_3D);
 			stacks.push_back(s);
 		}
 
@@ -838,15 +874,17 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			FileName ctf_stack = fn_ctf;
 			long int ctf_imgno = 0;
 			ctf_stack.decompose(ctf_imgno, ctf_stack);
-			const auto ins = ctf_index.emplace(ctf_stack, (int32_t) stacks.size());
+			const FileName clean = ctf_stack.removeFileFormat();
+			const auto ins = ctf_index.emplace(clean, (int32_t) stacks.size());
 			if (ins.second)
 			{
 				SourceStack s;
-				s.clean = ctf_stack.removeFileFormat();
-				s.mirror = mirrorPath(fn_scratch, s.clean, true);
+				s.clean = clean;
+				s.mirror = mirrorPath(fn_scratch, clean, true);
 				stacks.push_back(s);
 			}
 			scratch_ctf_entry_of_particle[p] = ins.first->second;
+			scratch_ctf_imgno_of_particle[p] = (ctf_imgno > 0) ? (int32_t) ctf_imgno : 0;
 		}
 	}
 
@@ -967,6 +1005,25 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		{
 			const int i = sync[k];
 			const SourceStack &s = stacks[i];
+
+			// Another job may have published this stack between the hit test
+			// and now; re-use it instead of copying the same bytes again.
+			const FileStamp published = statFile(s.mirror);
+			if (matchesSource(published, s.size, s.mtime_ns))
+			{
+				bool usable = touchAtime(s.mirror);
+				if (!usable)
+				{
+					const FileStamp again = statFile(s.mirror);
+					usable = matchesSource(again, s.size, s.mtime_ns);
+				}
+				if (usable)
+				{
+					present[i] = 1;
+					continue;
+				}
+			}
+
 			const FileName fn_tmp = claimPath(s.mirror);
 			const int fd = claimEntry(fn_tmp);
 			if (fd == -1)
@@ -1016,7 +1073,6 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			continue;
 		}
 		present[i] = 1;
-		touchAtime(stacks[i].mirror);
 	}
 
 	const long int n_synced = n_synced_atomic.load();
