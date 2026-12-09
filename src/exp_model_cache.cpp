@@ -20,19 +20,19 @@
 
 // Scratch-disk caching of particle stacks.
 //
-// The cache mirrors the source tree:
+// Every source stack is resolved to its canonical absolute path (realpath,
+// so symlinks and ".." are handled by the kernel) and mirrored under:
 //
-//   <scratch_dir>/relion_volatile/<project>/<relative source path>
-//   <scratch_dir>/relion_volatile/<project>/_absolute/<absolute source path>
+//   <scratch_dir>/relion_volatile/<project>/_absolute/<canonical source path>
 //
 // A whole stack is copied verbatim with copy_file_range() (16 MB read/write
 // fallback), keeping the bytes, the slice numbering and the source mtime. A
 // cached stack is a hit when its size and nanosecond mtime are exactly those
 // of the source; anything else is copied again. The reader selects slices with
 // the usual "<imgno>@<stack>" mechanism, so a job that uses several slices of
-// one stack opens that stack once. Source paths containing ".." are not
-// mirrored: normalising them lexically is wrong in the presence of symlinks,
-// so those stacks are read from their source instead.
+// one stack opens that stack once. Because the mirror is keyed by the resolved
+// path, different spellings of the same file (relative, absolute, through a
+// symlink) all share one cache entry.
 //
 // Concurrent jobs share one cache:
 //
@@ -238,59 +238,42 @@ namespace
 		return fn_root + "leases/";
 	}
 
-	// Turn a STAR path into its mirrored cache path under fn_project. Returns
-	// an empty name when the path cannot be mirrored exactly: "..", a
-	// non-CLEAN path, a reserved component, or an extension the RELION reader
-	// would misinterpret.
-	FileName mirrorPath(const FileName &fn_project, const FileName &fn_source, bool is_3D)
+	// Resolve fn_source to its canonical absolute path and derive the mirror
+	// path under _absolute/. Returns false when the source cannot be read, has
+	// an extension the RELION reader would misinterpret, or cannot be mirrored
+	// exactly.
+	bool mirrorPath(const FileName &fn_project, const FileName &fn_source, bool is_3D,
+	                FileName &fn_canonical, FileName &fn_mirror)
 	{
 		const FileName source = fn_source.removeFileFormat();
 
 		const std::string ext = source.getExtension();
 		const bool ext_ok = is_3D ? (ext == "mrc" || ext == "map") : (ext == "mrcs");
 		if (!ext_ok)
-			return "";
+			return false;
 
-		const bool absolute = (!source.empty() && source[0] == '/');
-		const size_t start = absolute ? 1 : 0;
+		// realpath() resolves symlinks and ".." against the current working
+		// directory, so the mirror is stable and unambiguous.
+		char *resolved = ::realpath(source.c_str(), NULL);
+		if (resolved == NULL)
+			return false;
+		fn_canonical = resolved;
+		std::free(resolved);
 
-		std::vector<std::string> parts;
-		size_t pos = start;
-		while (pos <= source.length())
-		{
-			const size_t slash = source.find('/', pos);
-			const std::string comp = (slash == std::string::npos)
-			                       ? source.substr(pos) : source.substr(pos, slash - pos);
-			pos = (slash == std::string::npos) ? source.length() + 1 : slash + 1;
+		const std::string &path = fn_canonical;
+		if (path.empty() || path[0] != '/')
+			return false;
 
-			if (comp.empty() || comp == ".")
-				continue;
-			// ".." cannot be normalised without resolving symlinks.
-			if (comp == "..")
-				return "";
+		// One component longer than 200 bytes could exceed NAME_MAX on the
+		// scratch file system.
+		const size_t slash = path.rfind('/');
+		if (slash == std::string::npos || path.length() - slash - 1 > 200)
+			return false;
 
-			parts.push_back(comp);
-		}
-
-		if (parts.empty() || parts.back().length() > 200)
-			return "";
-
-		// "_absolute" is how absolute paths are marked; a relative path that
-		// starts with it would collide with them.
-		if (!absolute && parts[0] == "_absolute")
-			return "";
-
-		FileName rel;
-		if (absolute)
-			rel += "_absolute/";
-		for (size_t i = 0; i + 1 < parts.size(); i++)
-		{
-			rel += parts[i];
-			rel += '/';
-		}
-		rel += parts.back();
-
-		return fn_project + rel;
+		fn_mirror = fn_project;
+		fn_mirror += "_absolute";
+		fn_mirror += path;
+		return true;
 	}
 
 	// ------------------------------------------------------------------
@@ -820,8 +803,8 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 	// One record per distinct source stack, plus the per-particle mapping.
 	struct SourceStack
 	{
-		FileName clean;     // path without @imgno, with a :format specifier removed
-		FileName mirror;    // cache path, empty when this stack is not cached
+		FileName clean;     // canonical source path, without @imgno and :format
+		FileName mirror;    // cache path
 		long int size = 0;
 		long int mtime_ns = 0;
 		bool stat_ok = false;
@@ -829,7 +812,41 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 
 	std::vector<SourceStack> stacks;
 	std::vector<int32_t> source_of_particle(n_part, -1);
-	std::unordered_map<std::string, int32_t> index_of;
+	std::unordered_map<std::string, int32_t> index_of_name;   // cleaned name -> entry
+	std::unordered_map<std::string, int32_t> index_of_mirror; // mirror path -> entry
+
+	// Map a source stack to its cache entry; -1 means it is not cached (missing
+	// file or unsupported format). Different spellings that resolve to the same
+	// canonical file share one entry.
+	auto cacheEntryFor = [&](const FileName &fn_stack, bool file_is_3D) -> int32_t
+	{
+		const FileName clean = fn_stack.removeFileFormat();
+		const auto known = index_of_name.find(clean);
+		if (known != index_of_name.end())
+			return known->second;
+
+		int32_t entry = -1;
+		FileName canonical, mirror;
+		if (mirrorPath(fn_scratch, clean, file_is_3D, canonical, mirror))
+		{
+			const auto shared = index_of_mirror.find(mirror);
+			if (shared != index_of_mirror.end())
+			{
+				entry = shared->second;
+			}
+			else
+			{
+				entry = (int32_t) stacks.size();
+				SourceStack s;
+				s.clean = canonical;
+				s.mirror = mirror;
+				stacks.push_back(s);
+				index_of_mirror.emplace(mirror, entry);
+			}
+		}
+		index_of_name.emplace(clean, entry);
+		return entry;
+	};
 
 	for (long int p = 0; p < n_part; p++)
 	{
@@ -841,19 +858,7 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 		else if (imgno < 1)
 			imgno = 1;
 
-		// The cleaned path is the cache identity: "stack.mrcs" and
-		// "stack.mrcs:mrcs" are the same file and share one entry.
-		const FileName clean = fn_stack.removeFileFormat();
-		const auto ins = index_of.emplace(clean, (int32_t) stacks.size());
-		if (ins.second)
-		{
-			SourceStack s;
-			s.clean = clean;
-			s.mirror = mirrorPath(fn_scratch, clean, is_3D);
-			stacks.push_back(s);
-		}
-
-		source_of_particle[p] = ins.first->second;
+		source_of_particle[p] = cacheEntryFor(fn_stack, is_3D);
 		scratch_imgno_of_particle[p] = (int32_t) imgno;
 	}
 
@@ -863,7 +868,6 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 	// files on the source.
 	if (is_3D && do_ctf_image)
 	{
-		std::unordered_map<std::string, int32_t> ctf_index;
 		for (long int p = 0; p < n_part; p++)
 		{
 			FileName fn_ctf;
@@ -874,16 +878,8 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 			FileName ctf_stack = fn_ctf;
 			long int ctf_imgno = 0;
 			ctf_stack.decompose(ctf_imgno, ctf_stack);
-			const FileName clean = ctf_stack.removeFileFormat();
-			const auto ins = ctf_index.emplace(clean, (int32_t) stacks.size());
-			if (ins.second)
-			{
-				SourceStack s;
-				s.clean = clean;
-				s.mirror = mirrorPath(fn_scratch, clean, true);
-				stacks.push_back(s);
-			}
-			scratch_ctf_entry_of_particle[p] = ins.first->second;
+
+			scratch_ctf_entry_of_particle[p] = cacheEntryFor(ctf_stack, true);
 			scratch_ctf_imgno_of_particle[p] = (ctf_imgno > 0) ? (int32_t) ctf_imgno : 0;
 		}
 	}
@@ -898,8 +894,6 @@ void Experiment::copyParticlesToScratch(int verb, RFLOAT keep_free_Gb, bool do_c
 	for (long int i = 0; i < n_stacks; i++)
 	{
 		SourceStack &s = stacks[i];
-		if (s.mirror == "")
-			continue;
 
 		const FileStamp src = statFile(s.clean);
 		if (!src.ok)

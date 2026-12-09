@@ -363,7 +363,7 @@ TEST_CASE("whole stack is stored once for duplicate particles", "[scratch]")
 	REQUIRE(cachedFile(exp, 0) == cachedFile(exp, 3));
 }
 
-TEST_CASE("cache mirrors the relative source tree", "[scratch]")
+TEST_CASE("cache mirrors canonical absolute source paths", "[scratch]")
 {
 	TempDir tmp;
 	const std::string stack_rel = "Particles/job001/stack.mrcs";
@@ -382,21 +382,32 @@ TEST_CASE("cache mirrors the relative source tree", "[scratch]")
 	exp.is_3D = false;
 	exp.is_tomo = false;
 
-	ExpParticle particle;
-	particle.id = 0;
-	particle.name = "1@" + stack_rel;
-	particle.optics_group = 0;
-	particle.group_id = 0;
-	particle.optics_group_id = 0;
-	exp.particles.push_back(particle);
-	exp.sorted_idx.push_back(0);
+	// The same file once relative and once absolute: both resolve to the same
+	// canonical path and share one cache entry.
+	const std::string names[2] = {"1@" + stack_rel, "2@" + tmp.path + "/" + stack_rel};
+	for (int i = 0; i < 2; i++)
+	{
+		ExpParticle particle;
+		particle.id = i;
+		particle.name = names[i];
+		particle.optics_group = 0;
+		particle.group_id = 0;
+		particle.optics_group_id = i;
+		exp.particles.push_back(particle);
+		exp.sorted_idx.push_back(i);
+	}
 
 	prepare(exp, scratch, "testcache", opts);
 
-	REQUIRE(exp.nr_on_scratch == 1);
+	REQUIRE(exp.nr_on_scratch == 2);
+	REQUIRE(countCacheFiles(scratch, "testcache") == 1);
+
+	const std::string canonical = std::filesystem::canonical(tmp.path + "/" + stack_rel).string();
 	const std::string fn = cachedFile(exp, 0);
-	REQUIRE(fn == scratch + "/relion_volatile/testcache/" + stack_rel);
+	REQUIRE(fn == scratch + "/relion_volatile/testcache/_absolute" + canonical);
+	REQUIRE(cachedFile(exp, 1) == fn);
 	REQUIRE(cachedImage(exp, 0) == "1@" + fn);
+	REQUIRE(cachedImage(exp, 1) == "2@" + fn);
 	REQUIRE(sameBytes(wholeFile(fn), wholeFile(tmp.path + "/" + stack_rel)));
 }
 
@@ -966,7 +977,7 @@ TEST_CASE("format suffixes share one cache entry", "[scratch]")
 	REQUIRE(sameBytes(wholeFile(cachedFile(exp, 0)), wholeFile(stack)));
 }
 
-TEST_CASE("paths containing .. are read from the source", "[scratch]")
+TEST_CASE("relative paths with .. are resolved before mirroring", "[scratch]")
 {
 	TempDir tmp;
 	const std::string scratch = tmp.path + "/scratch";
@@ -994,12 +1005,15 @@ TEST_CASE("paths containing .. are read from the source", "[scratch]")
 	opts.keep_free_Gb = 0;
 	prepare(exp, scratch, "testcache", opts);
 
-	// Lexical ".." normalisation would be wrong with symlinks, so this stack
-	// is not mirrored and the reader keeps using the source path.
-	REQUIRE(exp.nr_on_scratch == 0);
-	REQUIRE(countCacheFiles(scratch, "testcache") == 0);
-	FileName fn;
-	REQUIRE_FALSE(exp.getImageNameOnScratch(0, fn));
+	// The mirror uses the canonical absolute path, so ".." cannot alias two
+	// different files and the cache path is independent of the working dir.
+	REQUIRE(exp.nr_on_scratch == 1);
+	REQUIRE(countCacheFiles(scratch, "testcache") == 1);
+	const std::string canonical = std::filesystem::canonical(stack).string();
+	const std::string fn = cachedFile(exp, 0);
+	REQUIRE(fn == scratch + "/relion_volatile/testcache/_absolute" + canonical);
+	REQUIRE(cachedImage(exp, 0) == "1@" + fn);
+	REQUIRE(sameBytes(wholeFile(fn), wholeFile(stack)));
 }
 
 TEST_CASE("CTF volumes named as slices keep their slice number", "[scratch]")
